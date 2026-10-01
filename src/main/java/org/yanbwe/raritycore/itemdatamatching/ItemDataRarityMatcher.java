@@ -6,6 +6,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import org.yanbwe.raritycore.RarityCore;
+import org.yanbwe.raritycore.util.ItemStackNbtSerializer;
 
 import javax.annotation.Nullable;
 import java.util.*;
@@ -23,25 +24,6 @@ public class ItemDataRarityMatcher {
     private static final Map<ResourceLocation, List<ItemDataMatchRule>> RULES_CACHE = 
         new ConcurrentHashMap<>();
 
-    @Nullable
-    private static CompoundTag getItemStackTag(ItemStack itemStack) {
-        if (itemStack == null || itemStack.isEmpty()) {
-            return null;
-        }
-        
-        try {
-            net.minecraft.nbt.Tag nbt = itemStack.save(net.minecraft.core.RegistryAccess.EMPTY);
-            if (nbt instanceof CompoundTag itemNbt) {
-                return itemNbt;
-            }
-        } catch (Exception e) {
-            RarityCore.LOGGER.warn("无法将ItemStack序列化为NBT: {}", e.getMessage());
-        }
-        
-        return null;
-    }
-
-    
     /**
      * 获取物品的物品数据匹配稀有度(性能优化版)
      * 先检查是否有匹配规则，仅当规则存在时才序列化NBT，
@@ -84,7 +66,9 @@ public class ItemDataRarityMatcher {
      */
     @Nullable
     private static Integer calculateWithPrecomputedRules(ItemStack itemStack, List<ItemDataMatchRule> rules) {
-        CompoundTag nbt = getItemStackTag(itemStack);
+        // 必须使用真实的注册表访问：携带 minecraft:enchantments 等 Holder 组件的物品堆
+        // 无法用 RegistryAccess.EMPTY 序列化，否则这些物品的匹配规则会被整体跳过（issue #24）
+        CompoundTag nbt = ItemStackNbtSerializer.serialize(itemStack);
         if (nbt == null) {
             return null;
         }

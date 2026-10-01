@@ -5,6 +5,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.AddReloadListenerEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.server.ServerStartingEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import org.yanbwe.raritycore.RarityCore;
@@ -19,6 +20,7 @@ import org.yanbwe.raritycore.network.SyncManager;
 import org.yanbwe.raritycore.registry.RarityRegistry;
 import org.yanbwe.raritycore.service.ConfigReloadService;
 import org.yanbwe.raritycore.service.ServiceFactory;
+import org.yanbwe.raritycore.util.ItemStackNbtSerializer;
 
 /**
  * RarityCore 事件处理器
@@ -43,6 +45,20 @@ public class RarityCoreEventHandler {
         // ItemDataConfigLoader.loadAllConfigs() 已移至 ConfigReloadService.reloadOnStartup() 统一管理
     }
     
+    /**
+     * 世界加载事件
+     * <p>
+     * 记录客户端世界的注册表访问，供 {@link org.yanbwe.raritycore.util.ItemStackNbtSerializer}
+     * 序列化携带 Holder 组件（如 {@code minecraft:enchantments}）的物品堆时使用。
+     * 服务端世界由 {@code ServerLifecycleHooks} 实时提供，此处只关心非服务端世界。
+     * </p>
+     * @param event 世界加载事件
+     */
+    @SubscribeEvent
+    public void onLevelLoad(LevelEvent.Load event) {
+        ItemStackNbtSerializer.onLevelLoad(event.getLevel());
+    }
+
     /**
      * 服务器启动事件
      * @param event 服务器启动事件

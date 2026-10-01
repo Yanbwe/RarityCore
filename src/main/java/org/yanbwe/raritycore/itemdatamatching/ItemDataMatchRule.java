@@ -3,6 +3,7 @@ package org.yanbwe.raritycore.itemdatamatching;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
+import org.yanbwe.raritycore.util.ItemStackNbtSerializer;
 
 import java.util.List;
 import java.util.Objects;
@@ -51,6 +52,10 @@ public class ItemDataMatchRule {
     
     /**
      * 检查物品堆是否匹配此规则
+     * <p>
+     * 序列化必须使用真实的注册表访问，否则携带 Holder 组件（如 {@code minecraft:enchantments}）
+     * 的物品堆会直接判定为不匹配。详见 {@link ItemStackNbtSerializer}。
+     * </p>
      * @param itemStack 要检查的物品堆
      * @return 是否匹配
      */
@@ -59,18 +64,8 @@ public class ItemDataMatchRule {
             return false;
         }
 
-        CompoundTag nbt;
-        try {
-            net.minecraft.nbt.Tag tag = itemStack.save(net.minecraft.core.RegistryAccess.EMPTY);
-            if (!(tag instanceof CompoundTag)) {
-                return false;
-            }
-            nbt = (CompoundTag) tag;
-        } catch (Exception e) {
-            return false;
-        }
-        
-        return matchesNbt(nbt);
+        CompoundTag nbt = ItemStackNbtSerializer.serialize(itemStack);
+        return nbt != null && matchesNbt(nbt);
     }
     
     /**

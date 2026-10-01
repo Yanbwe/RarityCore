@@ -5,7 +5,6 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.minecraft.client.Minecraft;
-import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
@@ -28,6 +27,7 @@ import org.yanbwe.raritycore.itemdatamatching.ItemDataConfigLoader;
 import org.yanbwe.raritycore.network.EditModeRequestPayload;
 import org.yanbwe.raritycore.registry.RarityRegistry;
 import org.yanbwe.raritycore.util.ConfigFileUtils;
+import org.yanbwe.raritycore.util.ItemStackNbtSerializer;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -275,8 +275,9 @@ public class ClientEditModeHandler {
      */
     public static JsonObject generateFullMatchConfig(ItemStack itemStack, String itemIdStr, int rarity) {
         try {
-            // 序列化 ItemStack 为 NBT
-            Tag rawTag = itemStack.save(RegistryAccess.EMPTY);
+            // 序列化 ItemStack 为 NBT（必须使用客户端世界的注册表访问，
+            // 否则携带 minecraft:enchantments 等 Holder 组件的物品无法序列化）
+            Tag rawTag = ItemStackNbtSerializer.serialize(itemStack);
             if (!(rawTag instanceof CompoundTag itemNbt)) {
                 RarityCore.LOGGER.warn("FullMatch: Failed to serialize item {}", itemIdStr);
                 return null;

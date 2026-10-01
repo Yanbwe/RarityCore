@@ -1,5 +1,15 @@
 # RarityCore Changelog
 
+## [1211.14.9]
+
+### Fixed
+- Fixed stacks carrying enchantments (or any Holder-based component) **never matching `item_data_matches` rules** (issue #24): `ItemDataRarityMatcher` serialized stacks with `itemStack.save(RegistryAccess.EMPTY)`, but components such as `minecraft:enchantments` store registry elements as `Holder`s, and their codec (`RegistryFixedCodec`) requires both a present registry and the exact registry instance that created the holder — an empty registry always throws `IllegalStateException: Can't access registry ResourceKey[minecraft:root / minecraft:enchantment]`
+  - Consequence: `getItemStackTag()` swallowed the exception and returned null, and the caller bailed out before ever evaluating the rule conditions, so the whole `item_data_matches` rule was skipped for that stack — even a rule whose only condition is "id exists" never fired; on top of that, every tooltip render logged one ERROR plus one WARN
+  - Added `util.ItemStackNbtSerializer`: it picks the registry access for the current thread's logical side first (`ServerLifecycleHooks.getCurrentServer().registryAccess()` on the server thread, the `ClientLevel.registryAccess()` captured on `LevelEvent.Load` on the client), then falls back to the other side and finally to `RegistryAccess.EMPTY`
+  - A single fixed side cannot work: client and server hold separate registry instances in the same process (the client level is built from `ClientPacketListener.registryAccess()`), and `HolderOwner#canSerializeIn` is an **identity** check, so the wrong side throws `Element ... is not valid in current registry set`; in single-player the render thread must use the client registries
+  - Same root cause fixed in `ItemDataMatchRule.matches(ItemStack)` (public API path) and in edit mode's `FullMatch` config generation (`ClientEditModeHandler.generateFullMatchConfig`, which previously logged "Failed to serialize item" and gave up for enchanted items)
+  - Registry elements are still encoded by ID, so the serialized form is identical on both sides and no client/server rarity divergence is introduced
+
 ## [1211.14.8]
 
 ### Fixed
