@@ -11,6 +11,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.yanbwe.raritycore.cache.RenderCacheManager;
 import org.yanbwe.raritycore.client.IronSpellsDisplaySwitch;
+import org.yanbwe.raritycore.compat.colortooltips.ColorTooltipsCompat;
 import org.yanbwe.raritycore.config.ClientConfigManager;
 import org.yanbwe.raritycore.config.RarityStyleConfigManager;
 import org.yanbwe.raritycore.registry.RarityRegistry;
@@ -25,6 +26,15 @@ public class ItemStackMixin {
         
         // 检查是否启用物品名称变色功能 (client.json 总闸)
         if (!ClientConfigManager.isEnableItemNameColor()) {
+            return;
+        }
+
+        // 检测到 colortooltips 模组时跳过名称染色，避免重复上色
+        // ColorTooltips 负责物品名的渲染与着色（含物品名自带的格式化代码），
+        // 本模组再往名称根样式写稀有度颜色会覆盖它的呈现（issue #25）。
+        // 工具提示插入已在 RarityTooltipHandler 中按同一开关跳过，两处必须一致，
+        // 否则“由其接管”只接管了一半：提示行归 ColorTooltips，名称颜色仍被本模组改写。
+        if (ColorTooltipsCompat.isLoaded()) {
             return;
         }
         

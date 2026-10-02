@@ -3,12 +3,13 @@
 ## [1211.14.9]
 
 ### 修复
-- 修复承载附魔（或任何 Holder 型组件）的物品堆**无法命中 `item_data_matches` 规则**的问题（issue #24）：`ItemDataRarityMatcher` 用 `itemStack.save(RegistryAccess.EMPTY)` 序列化物品堆，而 `minecraft:enchantments` 等组件以 `Holder` 保存注册表元素，其编解码器（`RegistryFixedCodec`）既要求注册表存在、又要求该注册表**就是创建这个 Holder 的注册表实例**，空注册表必然抛 `IllegalStateException: Can't access registry ResourceKey[minecraft:root / minecraft:enchantment]`
-  - 后果：`getItemStackTag()` 捕获异常后返回 null，调用方在检查规则条件之前就直接返回 null，于是该物品的 `item_data_matches` 规则被整体跳过——即使规则只写了 "id 存在" 也照样不生效；同时每次渲染该物品的工具提示都会刷一条 ERROR + 一条 WARN
-  - 新增 `util.ItemStackNbtSerializer`：按"当前线程所属逻辑端"优先选择注册表访问（服务端线程用 `ServerLifecycleHooks.getCurrentServer().registryAccess()`；客户端用 `LevelEvent.Load` 记录的 `ClientLevel.registryAccess()`），失败后依次回退到另一端与 `RegistryAccess.EMPTY`
-  - 之所以不能固定使用某一端：同一进程内客户端与服务端各持有一套注册表实例（客户端世界由 `ClientPacketListener.registryAccess()` 构造），`HolderOwner#canSerializeIn` 是**同一性**比较，用错端会抛 `Element ... is not valid in current registry set`；单人游戏的渲染线程必须用客户端注册表
-  - 同一根因一并修复：`ItemDataMatchRule.matches(ItemStack)`（公开 API 路径）与编辑模式 `FullMatch` 配置生成（`ClientEditModeHandler.generateFullMatchConfig`，此前对附魔物品会打印 "Failed to serialize item" 并放弃生成配置）
-  - 附魔等注册表元素始终按 ID 编码，因此序列化结果在两端一致，不会引入端间稀有度分歧
+- 修复携带附魔等组件的物品堆无法命中 `item_data_matches` 规则的问题（issue #24）
+  - 表现：这类物品的匹配规则被整体跳过，连"id 存在"这样的条件也不生效，并且每次显示该物品的工具提示都会打印一条 ERROR 和一条 WARN
+  - 现在读取物品数据时会自动选用当前可用的注册表（取不到则逐级回退），规则恢复正常；编辑模式生成 `FullMatch` 配置、公开 API 的匹配入口一并修复
+  - 物品数据在客户端与服务端的序列化结果保持一致，不会引入两端的稀有度分歧
+- 修复安装灵动提示框（ColorTooltips）时，物品名自带的格式代码与自定义颜色被稀有度名称颜色覆盖的问题（issue #25）
+  - 原因：1.21.1 的兼容只让出了稀有度提示行，物品名染色没有一起让出，同一个提示框被两套着色互相覆盖；因为物品名染色完全不看 ColorTooltips，装与不装它都会复现
+  - 现在装了 ColorTooltips 时不再按稀有度改动物品名颜色，物品名保持自己的格式与颜色；未安装时行为不变，与 1.20.1 一致
 
 ## [1211.14.8]
 
