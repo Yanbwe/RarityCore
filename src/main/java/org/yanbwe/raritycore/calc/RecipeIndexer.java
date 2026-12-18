@@ -32,6 +32,14 @@ public class RecipeIndexer {
     }
 
     /**
+     * 重置配方索引，释放旧会话的配方管理器引用和测试用物品堆缓存
+     */
+    static void reset() {
+        recipeManager = null;
+        testStackCache.clear();
+    }
+
+    /**
      * 惰性查找包含指定物品作为配料的所有配方
      * 通过 Ingredient.test() 匹配而非展开 getItems(),避免大量 ItemStack 数组分配
      *

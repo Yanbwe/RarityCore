@@ -74,6 +74,24 @@ public class AutoRarityCalculator {
     }
 
     /**
+     * 服务器停止时重置自动计算状态，避免上一次会话的计算进度和配方索引延续到下一次进入世界
+     */
+    public static void resetForServerStop() {
+        isCalculating = false;
+        currentRound = 0;
+        pendingItemList = new ArrayDeque<>();
+        allRoundResults = new HashMap<>();
+        currentRoundResults = new HashMap<>();
+        itemFirstRoundMap = new HashMap<>();
+        maxRarityCache = new HashMap<>();
+        ingredientToRecipesMap = new HashMap<>();
+        totalItemsInRound = 0;
+        processedItemsInRound = 0;
+        lastProgressUpdateTime = 0;
+        RecipeIndexer.reset();
+    }
+
+    /**
      * 开始自动计算(在世界启动后调用)
      */
     public static void startAutoCalculation() {

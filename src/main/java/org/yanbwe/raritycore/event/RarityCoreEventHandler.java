@@ -82,6 +82,9 @@ public class RarityCoreEventHandler {
             ServiceFactory factory = ServiceFactory.getInstance();
             // 停止调度器服务
             factory.getSchedulerService().stopScheduledTasks();
+
+            // 清空自动稀有度计算状态，避免上一次会话的计算进度延续到下一次进入世界
+            org.yanbwe.raritycore.calc.AutoRarityCalculator.resetForServerStop();
             
             // 清空变更缓冲区
             SyncManager.clearChangeBuffer();
