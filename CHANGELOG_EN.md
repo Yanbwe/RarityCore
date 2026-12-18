@@ -1,5 +1,11 @@
 # RarityCore Changelog
 
+## [1201.14.5]
+
+### Fixed
+- Fixed a false "invalid or corrupted save data" error that could appear when re-entering a save after a normal exit without restarting the game; the save can now be re-entered normally
+- Fixed auto rarity calculation, incremental sync and network retries carrying stale state from the previous session after leaving and re-entering a world; every world entry now starts from a clean state
+
 ## [1201.14.4]
 
 ### Fixed
