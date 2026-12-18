@@ -1,5 +1,11 @@
 # RarityCore Changelog
 
+## [260x.14.3]
+
+### Fixed
+- Fixed auto rarity calculation progress, pending rarity changes and world tick listeners lingering after a normal world exit and carrying over into the next entry; every world entry now starts from a clean state
+- Fixed datapack rarity loading triggering client sync; clients are now covered by the full sync on login
+
 ## [260x.14.2]
 
 ### Fixed
