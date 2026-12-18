@@ -24,12 +24,18 @@ public class DelayedSyncManager {
     private static volatile boolean syncScheduled = false;
     private static volatile long lastScheduleTime = 0;
     
-    static {
-        syncExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "RarityCore-Delayed-Sync");
-            t.setDaemon(true);
-            return t;
-        });
+    /**
+     * 获取同步执行器。服务器停止时会关闭执行器，下一次进入世界时重新创建。
+     */
+    private static synchronized ScheduledExecutorService getSyncExecutor() {
+        if (syncExecutor == null || syncExecutor.isShutdown()) {
+            syncExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "RarityCore-Delayed-Sync");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return syncExecutor;
     }
     
     /**
@@ -47,7 +53,7 @@ public class DelayedSyncManager {
         syncScheduled = true;
         lastScheduleTime = currentTime;
         
-        syncExecutor.schedule(() -> {
+        getSyncExecutor().schedule(() -> {
             performDelayedSync();
             syncScheduled = false;
         }, SYNC_DELAY_MS, TimeUnit.MILLISECONDS);
@@ -59,7 +65,7 @@ public class DelayedSyncManager {
      * 立即执行延迟同步（强制执行）
      */
     public static void forceImmediateSync() {
-        syncExecutor.execute(() -> {
+        getSyncExecutor().execute(() -> {
             performDelayedSync();
             syncScheduled = false;
         });
@@ -72,7 +78,7 @@ public class DelayedSyncManager {
      * 同时防止与定时器线程并发执行 performDelayedSync。
      */
     public static void flushPendingOperations() {
-        syncExecutor.execute(() -> {
+        getSyncExecutor().execute(() -> {
             performDelayedSync();
             syncScheduled = false;
         });
@@ -130,14 +136,15 @@ public class DelayedSyncManager {
      * 关闭同步管理器
      */
     public static void shutdown() {
-        if (syncExecutor != null && !syncExecutor.isShutdown()) {
+        ScheduledExecutorService executor = syncExecutor;
+        if (executor != null && !executor.isShutdown()) {
             RarityCore.LOGGER.debug("Shutting down DelayedSyncManager executor");
-            syncExecutor.shutdown();
+            executor.shutdown();
             try {
-                if (!syncExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
                     RarityCore.LOGGER.warn("DelayedSyncManager executor did not terminate gracefully, forcing shutdown");
-                    syncExecutor.shutdownNow();
-                    if (!syncExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    executor.shutdownNow();
+                    if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
                         RarityCore.LOGGER.error("DelayedSyncManager executor could not be terminated");
                     }
                 } else {
@@ -145,7 +152,7 @@ public class DelayedSyncManager {
                 }
             } catch (InterruptedException e) {
                 RarityCore.LOGGER.warn("Interrupted while waiting for DelayedSyncManager executor to terminate");
-                syncExecutor.shutdownNow();
+                executor.shutdownNow();
                 Thread.currentThread().interrupt();
             }
         }

@@ -53,6 +53,7 @@ public class RarityCoreEventHandler {
         try {
             ServiceFactory factory = ServiceFactory.getInstance();
             factory.getSchedulerService().stopScheduledTasks();
+            org.yanbwe.raritycore.calc.AutoRarityCalculator.resetForServerStop();
             org.yanbwe.raritycore.network.SyncManager.clearChangeBuffer();
             org.yanbwe.raritycore.network.DelayedSyncManager.shutdown();
             org.yanbwe.raritycore.network.NetworkRetryManager.shutdown();

@@ -69,7 +69,9 @@ public class RarityDataLoader extends SimpleJsonResourceReloadListener {
                             continue;
                         }
 
-                        RarityRegistry.register(item, rarity);
+                        // 数据包重载阶段只更新注册表，客户端由玩家登录时的全量同步覆盖，
+                        // 避免在资源重载线程里提交增量同步任务
+                        RarityRegistry.register(item, rarity, false);
                     } else {
                         RarityCore.LOGGER.warn("Invalid rarity data format for item '{}' in rarity data file '{}'", itemEntry.getKey(), location);
                     }

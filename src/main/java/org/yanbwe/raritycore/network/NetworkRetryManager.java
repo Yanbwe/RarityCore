@@ -24,25 +24,38 @@ public class NetworkRetryManager {
     private static final double EXPONENTIAL_BACKOFF_MULTIPLIER = 2.0;
     
     // 单线程调度器即可满足延迟重试需求，避免多线程资源浪费
-    private static final ScheduledExecutorService retryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "RarityCore-Network-Retry");
-            t.setDaemon(true);
-            return t;
+    private static volatile ScheduledExecutorService retryScheduler;
+
+    /**
+     * 获取重试调度器。服务器停止时会关闭调度器，下一次进入世界时重新创建。
+     */
+    private static synchronized ScheduledExecutorService getRetryScheduler() {
+        if (retryScheduler == null || retryScheduler.isShutdown()) {
+            retryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "RarityCore-Network-Retry");
+                t.setDaemon(true);
+                return t;
+            });
         }
-    );
+        return retryScheduler;
+    }
 
     /**
      * 关闭重试调度器，释放线程资源
      * 在服务器停止时调用，确保 JVM 能干净退出
      */
     public static void shutdown() {
-        retryScheduler.shutdown();
+        ScheduledExecutorService scheduler = retryScheduler;
+        if (scheduler == null || scheduler.isShutdown()) {
+            return;
+        }
+        scheduler.shutdown();
         try {
-            if (!retryScheduler.awaitTermination(3, TimeUnit.SECONDS)) {
-                retryScheduler.shutdownNow();
+            if (!scheduler.awaitTermination(3, TimeUnit.SECONDS)) {
+                scheduler.shutdownNow();
             }
         } catch (InterruptedException e) {
-            retryScheduler.shutdownNow();
+            scheduler.shutdownNow();
             Thread.currentThread().interrupt();
         }
     }
@@ -53,7 +66,7 @@ public class NetworkRetryManager {
      */
     private static void scheduleRetry(Runnable task, long delayMs) {
         try {
-            retryScheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+            getRetryScheduler().schedule(task, delayMs, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
             RarityCore.LOGGER.debug("Retry scheduler is shutting down, retry task rejected");
         }
