@@ -16,6 +16,8 @@ public class RarityCoreEventHandler {
     private static final Identifier RARITY_DATA_LOADER_KEY = Identifier.fromNamespaceAndPath("raritycore", "rarity");
     private static final Identifier ITEM_DATA_CONFIG_LOADER_KEY = Identifier.fromNamespaceAndPath("raritycore", "item_data_matches");
 
+    private org.yanbwe.raritycore.tick.ServerTickListener serverTickListener;
+
     @SubscribeEvent
     public void addReloadListeners(AddServerReloadListenersEvent event) {
         ServiceFactory factory = ServiceFactory.getInstance();
@@ -35,7 +37,8 @@ public class RarityCoreEventHandler {
 
     @SubscribeEvent
     public void onServerStarting(ServerStartingEvent event) {
-        NeoForge.EVENT_BUS.register(new org.yanbwe.raritycore.tick.ServerTickListener());
+        serverTickListener = new org.yanbwe.raritycore.tick.ServerTickListener();
+        NeoForge.EVENT_BUS.register(serverTickListener);
     }
 
     @SubscribeEvent
@@ -43,7 +46,14 @@ public class RarityCoreEventHandler {
         ServiceFactory factory = ServiceFactory.getInstance();
         factory.getSchedulerService().stopScheduledTasks();
 
+        if (serverTickListener != null) {
+            NeoForge.EVENT_BUS.unregister(serverTickListener);
+            serverTickListener = null;
+        }
+
+        org.yanbwe.raritycore.calc.AutoRarityCalculator.resetForServerStop();
         org.yanbwe.raritycore.network.SyncManager.clearChangeBuffer();
+        org.yanbwe.raritycore.network.SyncBatchManager.clearAllOperations();
 
         org.yanbwe.raritycore.network.DelayedSyncManager.shutdown();
     }
