@@ -1,5 +1,10 @@
 # RarityCore Changelog
 
+## [1211.14.10]
+
+### Fixed
+- Fixed auto rarity calculation carrying over stale progress — or not starting at all — after leaving a world mid-calculation and re-entering; calculation now starts from a clean state on the next world entry
+
 ## [1211.14.9]
 
 ### Fixed
