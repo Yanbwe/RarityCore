@@ -17,6 +17,8 @@ public class RarityCoreEventHandler {
     private static final Identifier RARITY_DATA_LOADER_KEY = Identifier.fromNamespaceAndPath("raritycore", "rarity");
     private static final Identifier ITEM_DATA_CONFIG_LOADER_KEY = Identifier.fromNamespaceAndPath("raritycore", "item_data_matches");
 
+    private org.yanbwe.raritycore.tick.ServerTickListener serverTickListener;
+
     @SubscribeEvent
     public void addReloadListeners(AddServerReloadListenersEvent event) {
         ServiceFactory factory = ServiceFactory.getInstance();
@@ -36,7 +38,8 @@ public class RarityCoreEventHandler {
         ConfigReloadService.reloadOnStartup();
         factory.getSchedulerService().startScheduledTasks();
 
-        NeoForge.EVENT_BUS.register(new org.yanbwe.raritycore.tick.ServerTickListener());
+        serverTickListener = new org.yanbwe.raritycore.tick.ServerTickListener();
+        NeoForge.EVENT_BUS.register(serverTickListener);
 
         // 服务器启动/重载后重置网络调度器状态，避免旧残留
         org.yanbwe.raritycore.network.DelayedSyncManager.reset();
@@ -48,7 +51,14 @@ public class RarityCoreEventHandler {
             ServiceFactory factory = ServiceFactory.getInstance();
             factory.getSchedulerService().stopScheduledTasks();
 
+            if (serverTickListener != null) {
+                NeoForge.EVENT_BUS.unregister(serverTickListener);
+                serverTickListener = null;
+            }
+
+            org.yanbwe.raritycore.calc.AutoRarityCalculator.resetForServerStop();
             org.yanbwe.raritycore.network.SyncManager.clearChangeBuffer();
+            org.yanbwe.raritycore.network.SyncBatchManager.clearAllOperations();
 
             org.yanbwe.raritycore.network.DelayedSyncManager.shutdown();
             org.yanbwe.raritycore.network.ItemDataSyncManager.shutdown();

@@ -614,6 +614,23 @@ public class AutoRarityCalculator {
         return isCalculating;
     }
 
+    /**
+     * 服务器停止时重置自动计算状态，避免上一次会话的计算进度延续到下一次进入世界
+     */
+    public static void resetForServerStop() {
+        isCalculating = false;
+        currentRound = 0;
+        pendingItemList = new ArrayList<>();
+        allRoundResults = new HashMap<>();
+        currentRoundResults = new HashMap<>();
+        itemFirstRoundMap = new HashMap<>();
+        maxRarityCache = new HashMap<>();
+        ingredientToRecipesMap = new HashMap<>();
+        totalItemsInRound = 0;
+        processedItemsInRound = 0;
+        lastProgressUpdateTime = 0;
+    }
+
     public static int getCurrentRound() {
         return currentRound;
     }
