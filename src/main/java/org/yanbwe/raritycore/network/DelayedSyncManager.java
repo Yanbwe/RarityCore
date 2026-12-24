@@ -1,205 +1,179 @@
 package org.yanbwe.raritycore.network;
 
-import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerPlayer;
-import net.minecraftforge.network.PacketDistributor;
-import net.minecraftforge.server.ServerLifecycleHooks;
 import org.yanbwe.raritycore.RarityCore;
 
-import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 延迟同步管理器
- * 通过延迟和批量处理减少频繁的网络传输
+ * Coalesces incremental change operations into a single delayed flush.
+ * The timer thread never touches registry state or network channels; it only posts a
+ * token-checked task to the server thread via {@link SyncManager}.
  */
 public class DelayedSyncManager {
-    
-    private static final long SYNC_DELAY_MS = 1000; // 1秒延迟
-    private static final long MAX_BATCH_WAIT_MS = 5000; // 最大等待5秒
-    
+    private static final long SYNC_DELAY_MS = 1000L;
+    private static final long MAX_BATCH_WAIT_MS = 5000L;
+    private static final Object LOCK = new Object();
+
     private static ScheduledExecutorService syncExecutor;
-    private static volatile boolean syncScheduled = false;
-    private static volatile long lastScheduleTime = 0;
-    
-    /**
-     * 获取同步执行器。服务器停止时会关闭执行器，下一次进入世界时重新创建。
-     */
-    private static synchronized ScheduledExecutorService getSyncExecutor() {
+    private static ScheduledFuture<?> pendingTask;
+    private static long scheduleToken;
+    private static volatile boolean syncScheduled;
+    private static volatile long lastScheduleTime;
+
+    private DelayedSyncManager() {
+    }
+
+    private static ScheduledExecutorService getSyncExecutor() {
         if (syncExecutor == null || syncExecutor.isShutdown()) {
             syncExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "RarityCore-Delayed-Sync");
-                t.setDaemon(true);
-                return t;
+                Thread thread = new Thread(r, "RarityCore-Delayed-Sync");
+                thread.setDaemon(true);
+                return thread;
             });
         }
         return syncExecutor;
     }
-    
-    /**
-     * 调度延迟同步
-     * 如果已经有同步计划且在合理时间内，则不重复调度
-     */
+
+    /** Schedules one coalesced flush; repeated calls while a flush is pending are no-ops. */
     public static void scheduleDelayedSync() {
-        long currentTime = System.currentTimeMillis();
-        
-        // 如果已经安排了同步且时间间隔合理，就不重复安排
-        if (syncScheduled && (currentTime - lastScheduleTime) < (MAX_BATCH_WAIT_MS / 2)) {
+        if (!SyncManager.isServerSessionActive()) {
             return;
         }
-        
-        syncScheduled = true;
-        lastScheduleTime = currentTime;
-        
-        getSyncExecutor().schedule(() -> {
-            performDelayedSync();
-            syncScheduled = false;
-        }, SYNC_DELAY_MS, TimeUnit.MILLISECONDS);
-        
+        long now = System.currentTimeMillis();
+        synchronized (LOCK) {
+            if (pendingTask != null && !pendingTask.isDone()) {
+                return;
+            }
+            long token = ++scheduleToken;
+            syncScheduled = true;
+            lastScheduleTime = now;
+            try {
+                pendingTask = getSyncExecutor().schedule(() -> postScheduledFlush(token),
+                        SYNC_DELAY_MS, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                syncScheduled = false;
+                pendingTask = null;
+                RarityCore.LOGGER.debug("Delayed sync scheduler is shutting down, schedule rejected");
+                return;
+            }
+        }
         RarityCore.LOGGER.debug("Scheduled delayed sync in {}ms", SYNC_DELAY_MS);
     }
-    
-    /**
-     * 立即执行延迟同步（强制执行）
-     */
-    public static void forceImmediateSync() {
-        getSyncExecutor().execute(() -> {
-            performDelayedSync();
-            syncScheduled = false;
-        });
+
+    private static void postScheduledFlush(long token) {
+        boolean posted = SyncManager.runOnServer(() -> runScheduledFlush(token));
+        if (!posted) {
+            synchronized (LOCK) {
+                if (token == scheduleToken) {
+                    syncScheduled = false;
+                    pendingTask = null;
+                }
+            }
+        }
     }
-    
+
+    private static void runScheduledFlush(long token) {
+        boolean current;
+        synchronized (LOCK) {
+            current = token == scheduleToken && SyncManager.isServerSessionActive();
+            if (!current && token == scheduleToken) {
+                syncScheduled = false;
+                pendingTask = null;
+            }
+        }
+        if (!current) {
+            return;
+        }
+        try {
+            SyncManager.syncIncrementalChangesToClients();
+        } finally {
+            synchronized (LOCK) {
+                if (token == scheduleToken) {
+                    syncScheduled = false;
+                    pendingTask = null;
+                }
+            }
+        }
+    }
+
+    /** Forces an immediate flush on the server thread. */
+    public static void forceImmediateSync() {
+        flushPendingOperations();
+    }
+
     /**
-     * 强制刷新所有待处理操作
-     * 供 SchedulerService 定时器等外部调用者使用。
-     * 在 syncExecutor 中异步执行，避免阻塞调用者线程，
-     * 同时防止与定时器线程并发执行 performDelayedSync。
+     * Cancels any pending timer and drains/sends the current batch immediately. If called off the
+     * server thread the send is queued there; registry commits already run on the server thread.
      */
     public static void flushPendingOperations() {
-        getSyncExecutor().execute(() -> {
-            performDelayedSync();
+        synchronized (LOCK) {
+            scheduleToken++;
             syncScheduled = false;
-        });
-    }
-    
-    /**
-     * 执行延迟同步的具体逻辑
-     */
-    private static void performDelayedSync() {
-        try {
-            // 获取待处理的操作
-            List<ChangeOperation> pendingOps = SyncBatchManager.getAndClearPendingOperations();
-            
-            if (!pendingOps.isEmpty()) {
-                // 处理操作列表
-                List<ChangeOperation> optimizedOps = SyncBatchManager.optimizeOperations(pendingOps);
-                
-                if (!optimizedOps.isEmpty()) {
-                    RarityCore.LOGGER.debug("Performing delayed sync with {} optimized operations (was {})", 
-                        optimizedOps.size(), pendingOps.size());
-                    
-                    // 创建并发送增量同步包
-                    IncrementalSyncPacket packet = new IncrementalSyncPacket(optimizedOps);
-                    sendPacketToAllPlayers(packet);
-                }
-            }
-        } catch (Exception e) {
-            RarityCore.LOGGER.error("Error during delayed sync", e);
-            // 出错时清除同步标志，允许下次调度
-            syncScheduled = false;
-        }
-    }
-    
-    /**
-     * 发送包到所有在线玩家
-     */
-    private static void sendPacketToAllPlayers(IncrementalSyncPacket packet) {
-        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
-        if (server != null) {
-            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-                try {
-                    IncrementalSyncPacket.INSTANCE.send(
-                        PacketDistributor.PLAYER.with(() -> player), 
-                        packet
-                    );
-                } catch (Exception e) {
-                    RarityCore.LOGGER.warn("Failed to send sync packet to player {}: {}", 
-                        player.getName().getString(), e.getMessage());
-                }
+            if (pendingTask != null) {
+                pendingTask.cancel(false);
+                pendingTask = null;
             }
         }
+        if (!SyncManager.isServerSessionActive()) {
+            return;
+        }
+        SyncManager.syncIncrementalChangesToClients();
     }
-    
-    /**
-     * 关闭同步管理器
-     */
+
+    /** Cancels timer work and shuts the daemon scheduler down without blocking. */
     public static void shutdown() {
-        ScheduledExecutorService executor = syncExecutor;
-        if (executor != null && !executor.isShutdown()) {
-            RarityCore.LOGGER.debug("Shutting down DelayedSyncManager executor");
-            executor.shutdown();
-            try {
-                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                    RarityCore.LOGGER.warn("DelayedSyncManager executor did not terminate gracefully, forcing shutdown");
-                    executor.shutdownNow();
-                    if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                        RarityCore.LOGGER.error("DelayedSyncManager executor could not be terminated");
-                    }
-                } else {
-                    RarityCore.LOGGER.debug("DelayedSyncManager executor terminated gracefully");
-                }
-            } catch (InterruptedException e) {
-                RarityCore.LOGGER.warn("Interrupted while waiting for DelayedSyncManager executor to terminate");
-                executor.shutdownNow();
-                Thread.currentThread().interrupt();
+        ScheduledExecutorService executor;
+        synchronized (LOCK) {
+            scheduleToken++;
+            syncScheduled = false;
+            if (pendingTask != null) {
+                pendingTask.cancel(false);
+                pendingTask = null;
             }
+            executor = syncExecutor;
+            syncExecutor = null;
         }
-        syncScheduled = false;
-        RarityCore.LOGGER.debug("DelayedSyncManager shutdown completed");
+        if (executor != null) {
+            executor.shutdownNow();
+        }
     }
-    
-    /**
-     * 检查是否有待处理的同步操作
-     */
+
     public static boolean hasPendingOperations() {
         return SyncBatchManager.getPendingOperationCount() > 0;
     }
-    
-    /**
-     * 获取当前同步状态信息
-     */
+
     public static SyncStatus getStatus() {
         return new SyncStatus(
-            syncScheduled,
-            SyncBatchManager.getPendingOperationCount(),
-            System.currentTimeMillis() - lastScheduleTime
+                syncScheduled,
+                SyncBatchManager.getPendingOperationCount(),
+                System.currentTimeMillis() - lastScheduleTime
         );
     }
-    
-    /**
-     * 同步状态信息类
-     */
+
+    /** Snapshot of delayed-sync state for commands/diagnostics. */
     public static class SyncStatus {
         private final boolean scheduled;
         private final int pendingOperations;
         private final long timeSinceLastSchedule;
-        
+
         public SyncStatus(boolean scheduled, int pendingOperations, long timeSinceLastSchedule) {
             this.scheduled = scheduled;
             this.pendingOperations = pendingOperations;
             this.timeSinceLastSchedule = timeSinceLastSchedule;
         }
-        
+
         public boolean isScheduled() { return scheduled; }
         public int getPendingOperations() { return pendingOperations; }
         public long getTimeSinceLastSchedule() { return timeSinceLastSchedule; }
-        
+
         @Override
         public String toString() {
             return String.format("SyncStatus{scheduled=%s, pending=%d, sinceLast=%dms}",
-                scheduled, pendingOperations, timeSinceLastSchedule);
+                    scheduled, pendingOperations, timeSinceLastSchedule);
         }
     }
 }

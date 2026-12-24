@@ -4,7 +4,6 @@
 [![CurseForge](https://img.shields.io/badge/CurseForge-RarityCore-1bd1a5?logo=curseforge)](https://www.curseforge.com/minecraft/mc-mods/raritycore)
 [![Wiki](https://img.shields.io/badge/Wiki-RarityCore-1bd1a5?logo=wiki)](https://yanbwe.github.io/Yanbwe-Wiki/raritycore/)
 [![Forge](https://img.shields.io/badge/Forge-1.20.1-orange?logo=forge)](https://files.minecraftforge.net/)
-[![NeoForge](https://img.shields.io/badge/NeoForge-1.21.1|1.21.11|26.1.x-orange?logo=forge)](https://files.minecraftneoforge.net/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-green)](LICENSE)
 [![MC百科](https://img.shields.io/badge/MC百科-稀有度核心-8B4513)](https://www.mcmod.cn/class/24499.html)
 
@@ -34,7 +33,7 @@ Whether you're a casual player or a modpack author, RarityCore makes your game w
 | 🔧 **Smart Automation** | - Automatically recognizes items from 70+ major mods<br>- Calculates rarity based on recipe materials/difficulty |
 | 🖱️ **Visual Configuration** | Open your inventory in Creative mode → hold a key (e.g., `Ctrl`) and click an item → change its rarity instantly. |
 | ⚙️ **Multi-Dimensional Matching** | - Match by item ID<br>- Match by exact NBT data (e.g., sub‑items from TacZ)<br>- Regex support |
-| 🧩 **KubeJS Integration** | Provides `RarityCoreAPI` for KubeJS scripts to dynamically register/modify rarities. |
+| 🧩 **KubeJS Integration** | Provides `RarityCoreWrapper` bindings (`RarityCore` / `raritycore`) for KubeJS scripts to dynamically register/modify rarities and listen to rarity events. |
 | 🔗 **Ecosystem Integration** | - Cross‑compatibility with rarity systems from **Apotheosis**, **Iron's Spells 'n Spellbooks**, and others<br>- Actively supports GUIs like **Refined Storage** to ensure correct background rendering |
 
 ## 🔌 Developer API
@@ -62,28 +61,7 @@ repositories {
 }
 
 dependencies {
-    implementation fg.deobf("maven.modrinth:raritycore:1201.14.0")
-}
-```
-</details>
-
-<details>
-<summary>1.21.1 (NeoForge) — click to expand</summary>
-
-```gradle
-repositories {
-    mavenCentral()
-    maven {
-        name = "Modrinth"
-        url = "https://api.modrinth.com/maven"
-        content {
-            includeGroup "maven.modrinth"
-        }
-    }
-}
-
-dependencies {
-    implementation "maven.modrinth:raritycore:<version>"
+    implementation fg.deobf("maven.modrinth:raritycore:1201.14.5")
 }
 ```
 </details>
@@ -108,28 +86,7 @@ repositories {
 }
 
 dependencies {
-    implementation fg.deobf("org.yanbwe:raritycore:1201.14.0")
-}
-```
-</details>
-
-<details>
-<summary>1.21.1 (NeoForge) — click to expand</summary>
-
-```gradle
-repositories {
-    mavenCentral()
-    maven {
-        url = "https://maven.pkg.github.com/Yanbwe/RarityCore"
-        credentials {
-            username = "your-github-username"
-            password = "your-github-personal-access-token"
-        }
-    }
-}
-
-dependencies {
-    implementation "org.yanbwe:raritycore:1211.<version>"
+    implementation fg.deobf("org.yanbwe:raritycore:1201.14.5")
 }
 ```
 </details>
@@ -141,50 +98,6 @@ dependencies {
 > gpr.user=your-github-username
 > gpr.key=your-personal-access-token
 > ```
-
-<details>
-<summary>1.20.1 (Forge) — click to expand</summary>
-
-```gradle
-repositories {
-    mavenCentral()
-    maven {
-        name = "Modrinth"
-        url = "https://api.modrinth.com/maven"
-        content {
-            includeGroup "maven.modrinth"
-        }
-    }
-}
-
-dependencies {
-    implementation fg.deobf("maven.modrinth:raritycore:1201.14.0")
-}
-```
-</details>
-
-<details>
-<summary>1.21.1 (NeoForge) — click to expand</summary>
-
-```gradle
-repositories {
-    mavenCentral()
-    maven {
-        name = "Modrinth"
-        url = "https://api.modrinth.com/maven"
-        content {
-            includeGroup "maven.modrinth"
-        }
-    }
-}
-
-dependencies {
-    implementation "maven.modrinth:raritycore:<version>"
-}
-```
-</details>
-
-> The version can be found on the [Modrinth version page](https://modrinth.com/mod/raritycore/versions).
 
 ## 📜 License
 

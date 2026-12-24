@@ -1,5 +1,22 @@
 # RarityCore 更新日志
 
+## [未发布]
+
+### 修复
+- 重载与注册表分层：`/raritycore reload` 与数据包 `/reload` 现在按“数据包 < 自动计算 < 手动 `FinalRarity.json`”重建有效结果；删除、改值、切换世界或重载数据包后不再残留旧注册。自动计算配置不再清空手工批处理，`FinalRarity.json` 目录中的文件均能生效；数据包重载后在线客户端无需重进即可获得最新稀有度。
+- 缓存与同步：增量同步应用后立即失效相关缓存，其他玩家不再长期看到旧稀有度；自动计算、手动注册与重载后的同步请求不再从网络线程访问服务端数据，重载进度回调也不再使用 `Thread.sleep`。
+- 样式配置写回：`RarityStyle.json` 保存时只写入显式指定的逐级字段，保留未修改的 `tooltip`/`star`/`border` 配置和继承关系；逐级 setter 与 `setStyle` 多字段补丁不再互相覆盖；样式热路径复用缓存。
+- NBT 规则：数据包与本地规则统一加载并保留本地优先级；`range` 条件接受所有数值标签类型；`equals` 区分数值与字符串；精确结构匹配实际生效；规则表并发更新不再丢失刷新。
+- 渲染：容器槽与快捷栏不再重复绘制边框，实心边框不再遮挡物品、数量和耐久条；名称颜色按各等级配置生效并保留物品原名样式；铁魔法显示开关关闭时边框、工具提示与名称颜色一致回退，且不再影响服务端稀有度解析。
+- 命令与导出：注册或设置稀有度会拒绝 0 与负数；损坏的 `FinalRarity.json` 会先备份为 `.corrupt-*`，命令失败且不覆盖原文件；`/raritycore-client reload` 改为纯客户端命令，无需 OP；`export rarity` 支持 8 级，`export all` 只导出有效的手动层（数据包与手工配置，不含自动计算、Tag 与原版映射）。
+- 公共 API：`registerRarities` 批量注册会向客户端发送增量同步；`syncToClients` 每次调用递增版本并强制全量同步；`getRegistryMap` 返回不可变快照；`getLocalizedTooltip` 仅客户端可用。
+- KubeJS：`rarityChanged`、`rarityQuery`、`rarityTooltip` 三个事件现在由 Forge 事件实际桥接派发；新增 `raritycore` 小写绑定，并提供 `registerRarity`、`unregisterRarity`、`getRarityColor`、`getRarityTexture`、`isLevelTooltipEnabled`、`isLevelRendererEnabled` 等文档别名；未安装 KubeJS 时不会加载桥接类。
+- 多人游戏（协议 `1.3.0`）：`noRarity.defaultRarity` 以服务端全量同步值为准，断线后恢复本地值；全量/增量包携带会话 epoch 与 revision，过期快照被忽略；增量应用失败时客户端限流请求全量恢复；断线清理编辑状态、面板位置、缓存与同步基线。旧协议客户端连接会被拒绝。
+- 发布：工作流校验 tag 与 `mod_version` 一致，仅允许从 `1.20.1-forge` 手动触发；构建使用固定 `SOURCE_DATE_EPOCH`，同一提交可复现同一 jar；Release 与 artifact 同时包含 `sha256sums.txt`。
+
+### 文档
+- README 依赖示例更新为 `1201.14.5`，移除 1.21.1 依赖段；Wiki 的 API、KubeJS、样式配置与兼容性说明已与当前实现对齐。
+
 ## [1201.14.5]
 
 ### 修复
@@ -9,7 +26,7 @@
 ## [1201.14.4]
 
 ### 修复
-- 修复 `/raritycore reload` 之后新数据从不推送给客户端的问题：`NetworkRetryManager` 用 `channel instanceof IncrementalSyncPacket` / `instanceof RaritySyncPacket` 分派发送，但形参实为 `IncrementalSyncPacket.INSTANCE`／`RaritySyncPacket.INSTANCE`，其声明类型是 `SimpleChannel`，与包类没有任何继承关系，两个判断恒为假、方法恒返回 `false`（发送从未发生）。而调用方丢弃了返回值、"发送成功"日志又只在重试时打印，因此失败完全静默。后果不只是用户手写配置不生效——**75 个内置数据包 JSON（含 74 个模组）全部经 `RarityRegistry.register(item, rarity)`（默认同步）注册**，同样受影响
+- 修复 `/raritycore reload` 之后新数据从不推送给客户端的问题：`NetworkRetryManager` 用 `channel instanceof IncrementalSyncPacket` / `instanceof RaritySyncPacket` 分派发送，但形参实为 `IncrementalSyncPacket.INSTANCE`／`RaritySyncPacket.INSTANCE`，其声明类型是 `SimpleChannel`，与包类没有任何继承关系，两个判断恒为假、方法恒返回 `false`（发送从未发生）。而调用方丢弃了返回值、"发送成功"日志又只在重试时打印，因此失败完全静默。后果不只是用户手写配置不生效——**75 个内置数据包 JSON（含 74 个模组）由 `RarityDataLoader` 以 `RarityRegistry.register(item, rarity, false)` 写入数据包层（单条注册不触发同步），随后由 reload 流程调用 `syncRarityToClientsWithRetry` 显式全量推送**，因此同样受发送分派 bug 影响
   - 现在直接用通道形参发送，不再做无意义的类型判断；成功判定改为依据返回值而非"没有抛异常"，失败会真正重试并按玩家粒度只重试失败者，全失败时记录 error
 - 修复 `RarityStyle.json` 写盘时丢失逐级 `tooltip` 段的问题：`buildCurrentConfigJson` 的 `rarities` 循环只写出 `color`、`itemNameColor`、`border` 三个键，**从不写 `tooltip`**，而 `parseLevelOverride` 会读取它。于是任何一次保存（含 `setTooltipContent` / `setStarMode` / `setStarRepeatChar` 及 KubeJS 同名绑定触发的写盘）都会把该段从文件里抹掉，setter 改动重启即失，用户手写的逐级 tooltip/star 配置也永久读不回来
   - 同一处 `border` 原本无条件写全 4 个字段，重载时 `parseBorder` 把它们全部标记为"显式指定"，导致**"未指定即向低等级继承"在首次保存后永久失效**；逐级 `border.fallback` 也从不被写出

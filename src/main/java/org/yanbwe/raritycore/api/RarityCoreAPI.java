@@ -2,19 +2,22 @@ package org.yanbwe.raritycore.api;
 
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.api.distmarker.OnlyIn;
+import net.minecraftforge.server.ServerLifecycleHooks;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.yanbwe.raritycore.cache.DualCacheManager;
 import org.yanbwe.raritycore.config.RarityStyleConfigManager;
 import org.yanbwe.raritycore.config.ServerConfigManager;
 import org.yanbwe.raritycore.config.TagRarityConfigManager;
-import org.yanbwe.raritycore.event.RarityChangeEvent;
 import org.yanbwe.raritycore.event.RarityQueryEvent;
 import org.yanbwe.raritycore.event.RarityTooltipEvent;
 import org.yanbwe.raritycore.registry.RarityRegistry;
+import org.yanbwe.raritycore.network.SyncManager;
 import org.yanbwe.raritycore.util.RarityColorUtil;
 import org.yanbwe.raritycore.util.RarityConstants;
 import org.yanbwe.raritycore.util.RarityValidator;
@@ -84,12 +87,14 @@ public final class RarityCoreAPI {
         return RarityRegistry.getNormalizedRarity(item);
     }
 
-    /** 获取本地化稀有度工具提示 */
+    /** 获取本地化稀有度工具提示（仅客户端） */
+    @OnlyIn(Dist.CLIENT)
     public static String getLocalizedTooltip(@NotNull ItemStack itemStack) {
         return RarityRegistry.getLocalizedRarityTooltip(itemStack);
     }
 
-    /** 获取本地化稀有度工具提示 */
+    /** 获取本地化稀有度工具提示（仅客户端） */
+    @OnlyIn(Dist.CLIENT)
     public static String getLocalizedTooltip(@NotNull Item item) {
         return RarityRegistry.getLocalizedRarityTooltip(item);
     }
@@ -99,7 +104,7 @@ public final class RarityCoreAPI {
         return RarityRegistry.hasConfiguredRarity(item, itemStack);
     }
 
-    /** 获取所有已注册的稀有度映射（只读） */
+    /** 获取当前生效手工稀有度映射的不可变快照（只读，不会随注册表更新而变化） */
     public static Map<ResourceLocation, Integer> getRegistryMap() {
         return RarityRegistry.getItemRarityMap();
     }
@@ -222,19 +227,37 @@ public final class RarityCoreAPI {
     // 批量注册
     // ══════════════════════════════════════════════════════
 
-    /** 批量注册物品稀有度映射（不逐条同步，注册结束后统一同步一次） */
+    /**
+     * 原子批量注册物品稀有度映射（服务端线程提交，离线时排队）。
+     *
+     * <p>无效条目（null 物品/稀有度、无法解析的物品 id、小于 1 的稀有度）逐条跳过；同一物品重复出现时后者覆盖前者。
+     * 所有有效变更作为一次原子提交：缓存只重建一次、只发布一个聚合
+     * {@code RarityRegistryChangedEvent}，并只发送一个增量批次；不再逐条发布 {@code RarityChangeEvent}。
+     * 提交时配置版本递增一次，随后增量线包刷新再递增一次 revision（有活动会话时合计 +2）。
+     * 提交异步执行时，本方法返回时变更可能尚未生效。</p>
+     */
     public static void registerRarities(@NotNull java.util.Map<Item, Integer> entries) {
-        java.util.Map<ResourceLocation, org.yanbwe.raritycore.event.RarityRegistryChangedEvent.RarityChange> changes =
-                new java.util.HashMap<>();
-        for (java.util.Map.Entry<Item, Integer> e : entries.entrySet()) {
-            ResourceLocation id = net.minecraftforge.registries.ForgeRegistries.ITEMS.getKey(e.getKey());
-            Integer oldR = id != null ? RarityRegistry.getRarity(e.getKey()) : null;
-            RarityRegistry.register(e.getKey(), e.getValue(), false);
-            changes.put(id, new org.yanbwe.raritycore.event.RarityRegistryChangedEvent.RarityChange(oldR, e.getValue()));
+        if (entries == null || entries.isEmpty()) {
+            return;
         }
-        RarityRegistry.syncIncrementalChangesToClients();
-        net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(
-                new org.yanbwe.raritycore.event.RarityRegistryChangedEvent(changes));
+        java.util.Map<ResourceLocation, Integer> batch = new java.util.LinkedHashMap<>();
+        for (java.util.Map.Entry<Item, Integer> e : entries.entrySet()) {
+            Item item = e.getKey();
+            Integer rarity = e.getValue();
+            if (item == null || rarity == null || rarity < RarityConstants.MIN_RARITY) {
+                org.yanbwe.raritycore.RarityCore.LOGGER.warn("Ignored invalid batch rarity entry {}={}", item, rarity);
+                continue;
+            }
+            ResourceLocation id = net.minecraftforge.registries.ForgeRegistries.ITEMS.getKey(item);
+            if (id == null || id.equals(net.minecraftforge.registries.ForgeRegistries.ITEMS.getDefaultKey())) {
+                org.yanbwe.raritycore.RarityCore.LOGGER.warn("Ignored unregistered batch rarity item {}={}", item, rarity);
+                continue;
+            }
+            batch.put(id, rarity);
+        }
+        if (!batch.isEmpty()) {
+            RarityRegistry.registerBatch(batch, true);
+        }
     }
 
     // ══════════════════════════════════════════════════════
@@ -347,7 +370,7 @@ public final class RarityCoreAPI {
 
     /** 无稀有度物品兜底等级 */
     public static int getNoRarityDefaultRarity() {
-        return RarityStyleConfigManager.getDefaultsNoRarityDefaultRarity();
+        return RarityRegistry.getNoRarityDefault();
     }
 
     /** 逐级工具提示内容 */
@@ -407,9 +430,43 @@ public final class RarityCoreAPI {
         RarityStyleConfigManager.setNoRaritySkip(skip);
     }
 
-    /** 设置无稀有度物品兜底等级 */
+    /**
+     * 设置无稀有度物品兜底等级。
+     *
+     * <p>独立客户端（无逻辑服务器）只修改本地样式配置；服务端（含集成主机）在服务端线程写入权威样式，
+     * 值实际变化时递增 revision 并向所有玩家发布当前权威全量快照（含新的兜底等级）。</p>
+     */
     public static void setNoRarityDefaultRarity(int rarity) {
+        if (rarity < RarityConstants.MIN_RARITY) {
+            throw new IllegalArgumentException("rarity must be >= " + RarityConstants.MIN_RARITY + ", got " + rarity);
+        }
+        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
+        if (server == null) {
+            RarityStyleConfigManager.setNoRarityDefaultRarity(rarity);
+            return;
+        }
+        if (server.isSameThread()) {
+            applyServerDefaultRarity(rarity);
+            return;
+        }
+        try {
+            server.execute(() -> {
+                if (ServerLifecycleHooks.getCurrentServer() == server) {
+                    applyServerDefaultRarity(rarity);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            org.yanbwe.raritycore.RarityCore.LOGGER.warn("Rejected server default rarity update: server executor is stopping");
+        }
+    }
+
+    private static void applyServerDefaultRarity(int rarity) {
+        int before = RarityStyleConfigManager.getDefaultsNoRarityDefaultRarity();
         RarityStyleConfigManager.setNoRarityDefaultRarity(rarity);
+        int after = RarityStyleConfigManager.getDefaultsNoRarityDefaultRarity();
+        if (after != before) {
+            SyncManager.publishAuthoritativeFullSync();
+        }
     }
 
     /** 设置逐级边框是否使用纹理 */
@@ -441,9 +498,9 @@ public final class RarityCoreAPI {
     // 网络同步
     // ══════════════════════════════════════════════════════
 
-    /** 同步稀有度数据到所有客户端 */
+    /** 在服务端线程递增 revision 后向所有客户端发布当前权威全量快照；无活动服务器会话时为空操作 */
     public static void syncToClients() {
-        RarityRegistry.syncRarityToClients();
+        SyncManager.publishAuthoritativeFullSync();
     }
 
     // ══════════════════════════════════════════════════════

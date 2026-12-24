@@ -76,24 +76,14 @@ public class NbtMatchRule {
         if (fuzzyMatch) {
             return true;
         }
-        return hasExactNbtStructure(itemStack, nbt);
+        return NbtStructureMatcher.matches(nbt, conditions);
     }
 
     /**
      * 检查物品是否具有精确的NBT结构（不允许额外标签）
      */
     private boolean hasExactNbtStructure(ItemStack itemStack, CompoundTag nbt) {
-        // TODO: 实现精确NBT结构匹配
-        // 当前行为：始终返回true，导致fuzzyMatch:false（精确匹配）和fuzzyMatch:true（模糊匹配）
-        // 行为完全相同。配置了精确匹配(fuzzyMatch=false)的规则期望仅当物品NBT与条件完全匹配时才生效，
-        // 但实际效果等价于模糊匹配——只要所有指定条件满足即匹配，不检查是否存在额外的未覆盖键。
-        // 
-        // 未来实现建议：
-        // 1. 遍历物品的NBT树，收集所有存在的键路径
-        // 2. 与已定义的条件路径进行对比，检查是否存在条件未覆盖的额外键
-        // 3. 如果存在额外键 → 返回false（精确匹配失败）
-        // 4. 注意：需要处理"标签"(tag)键下的嵌套子键，并考虑某些模组自动添加的元数据键
-        return true;
+        return NbtStructureMatcher.matches(nbt, conditions);
     }
     
     // Getter方法

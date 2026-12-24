@@ -16,9 +16,6 @@ public class RarityCoreCommands {
         ExportManagementCommands.register(dispatcher);
         EditCommands.register(dispatcher);
         UtilityCommands.register(dispatcher);
-        
-        // 注册客户端命令(无需OP权限)
-        org.yanbwe.raritycore.client.ClientCommands.register(dispatcher);
     }
     
     /**
@@ -26,8 +23,9 @@ public class RarityCoreCommands {
      * 供其他类调用的转发方法
      * @param itemId 物品ID字符串
      * @param rarity 稀有度等级
+     * @return true 仅当配置已成功原子落盘
      */
-    public static void saveRarityToConfigPublic(String itemId, int rarity) {
-        RarityManagementCommands.saveRarityToConfig(itemId, rarity);
+    public static boolean saveRarityToConfigPublic(String itemId, int rarity) {
+        return RarityManagementCommands.saveRarityToConfig(itemId, rarity);
     }
 }

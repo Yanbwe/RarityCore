@@ -5,6 +5,11 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.RegisterClientCommandsEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import org.yanbwe.raritycore.RarityCore;
 import org.yanbwe.raritycore.cache.CacheConfig;
 import org.yanbwe.raritycore.cache.DualCacheManager;
 import org.yanbwe.raritycore.cache.RenderCacheManager;
@@ -18,8 +23,14 @@ import org.yanbwe.raritycore.util.StarDisplayManager;
  * 负责注册所有客户端相关的子命令
  * 供没有OP权限的普通玩家使用
  */
+@Mod.EventBusSubscriber(modid = RarityCore.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE, value = Dist.CLIENT)
 public class ClientCommands {
     
+    @SubscribeEvent
+    public static void onRegisterClientCommands(RegisterClientCommandsEvent event) {
+        register(event.getDispatcher());
+    }
+
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("raritycore-client")
             .then(Commands.literal("reload")
@@ -30,9 +41,6 @@ public class ClientCommands {
                     StarDisplayManager.getInstance().reloadConfiguration();
                     // 刷新缓存
                     CacheRefreshCoordinator.coordinateRefresh();
-                    // 处理 skipUnconfiguredItems 配置变更
-                    ItemBorderRenderer.handleSkipConfigChange();
-                    RarityTooltipHandler.handleSkipConfigChange();
                     context.getSource().sendSuccess(() -> Component.translatable("rarity.core.client_config_reloaded")
                         .withStyle(ChatFormatting.GREEN), false);
                     return 1;

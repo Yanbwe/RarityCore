@@ -1,65 +1,51 @@
 package org.yanbwe.raritycore.config;
 
-
+import net.minecraft.resources.ResourceLocation;
 import org.yanbwe.raritycore.RarityCore;
+import org.yanbwe.raritycore.registry.RarityManualLayer;
 import org.yanbwe.raritycore.util.ConfigLoaderUtils;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.stream.Stream;
 
 /**
- * FinalRarityConfig文件夹加载器
- * 负责加载config/raritycore/FinalRarityConfig文件夹中的所有JSON配置文件
+ * Loads FinalRarityConfig/*.json in stable filename order into a candidate layer.
+ * Malformed individual files are skipped; failure to list or create the directory fails the call.
  */
 public class FinalRarityConfigFolderLoader {
 
-
-    /**
-     * 加载FinalRarityConfig文件夹中的所有JSON文件
-     * 文件按字母顺序加载,后加载的会覆盖先加载的同名物品配置
-     */
-    public static void loadFinalRarityConfigFolder() {
-        Path configFolder = ConfigManager.getFinalRarityConfigFolderPath();
-        
-        // 确保目录存在
-        try {
-            Files.createDirectories(configFolder);
-        } catch (IOException e) {
-            RarityCore.LOGGER.error("Cannot create FinalRarityConfig directory: {}", configFolder, e);
-            return;
-        }
-
-        // 检查目录是否存在且是目录
-        if (!Files.exists(configFolder) || !Files.isDirectory(configFolder)) {
-            RarityCore.LOGGER.info("FinalRarityConfig folder not found, skipping: {}", configFolder);
-            return;
-        }
-
-        try {
-            // 获取所有JSON文件并按名称排序
-            Path[] jsonFiles = Files.list(configFolder)
-                .filter(path -> path.toString().endsWith(".json"))
-                .sorted()
-                .toArray(Path[]::new);
-            
-            RarityCore.LOGGER.info("Found {} JSON files in FinalRarityConfig folder", jsonFiles.length);
-            
-            // 按顺序加载所有JSON文件
-            for (Path jsonFile : jsonFiles) {
-                RarityCore.LOGGER.info("Loading FinalRarityConfig file: {}", jsonFile.getFileName());
-                loadRarityDataFromFile(jsonFile);
-            }
-            
-        } catch (IOException e) {
-            RarityCore.LOGGER.error("Error reading FinalRarityConfig folder: {}", configFolder, e);
-        }
+    public static boolean loadInto(RarityManualLayer.Builder sink) {
+        return loadInto(sink, ConfigManager.getFinalRarityConfigFolderPath(), ConfigLoaderUtils::isRegisteredItem);
     }
 
-    /**
-     * 从单个JSON文件加载稀有度数据
-     */
-    private static void loadRarityDataFromFile(Path configFile) {
-        ConfigLoaderUtils.loadJsonConfigFileWithBatch(configFile, configFile.getFileName().toString(), true);
+    /** Testable form with an explicit directory and item predicate; production uses the configured folder. */
+    public static boolean loadInto(RarityManualLayer.Builder sink, Path folder, java.util.function.Predicate<ResourceLocation> validItem) {
+        if (sink == null || folder == null || validItem == null) return false;
+        try {
+            Files.createDirectories(folder);
+        } catch (IOException e) {
+            RarityCore.LOGGER.error("Cannot create FinalRarityConfig directory {}", folder, e);
+            return false;
+        }
+        List<Path> files;
+        try (Stream<Path> stream = Files.list(folder)) {
+            files = stream.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".json"))
+                    .sorted()
+                    .toList();
+        } catch (IOException e) {
+            RarityCore.LOGGER.error("Cannot list FinalRarityConfig directory {}; keeping previous manual layer", folder, e);
+            return false;
+        }
+        RarityCore.LOGGER.info("Found {} JSON files in FinalRarityConfig folder", files.size());
+        for (Path file : files) {
+            if (!ConfigLoaderUtils.parseFile(file, file.getFileName().toString(), sink, validItem)) {
+                RarityCore.LOGGER.warn("Skipped invalid FinalRarityConfig file {}", file);
+            }
+        }
+        return true;
     }
 }

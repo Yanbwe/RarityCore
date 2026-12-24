@@ -113,7 +113,7 @@ public class UtilityCommands {
             org.yanbwe.raritycore.cache.RenderCacheManager.getCacheStats();
         
         int pendingChanges = SyncManager.getPendingChangeCount();
-        int registrySize = org.yanbwe.raritycore.registry.RarityRegistry.ITEM_RARITY_MAP.size();
+        int registrySize = org.yanbwe.raritycore.registry.RarityRegistry.getItemRarityMap().size();
         
         source.sendSuccess(() -> Component.translatable("rarity.core.performance_stats_title").withStyle(ChatFormatting.GOLD), false);
         source.sendSuccess(() -> Component.translatable("rarity.core.registry_size", registrySize).withStyle(ChatFormatting.YELLOW), false);
@@ -129,13 +129,8 @@ public class UtilityCommands {
      * 触发性能优化
      */
     private static int triggerManualOptimization(CommandSourceStack source) {
-        // 清理缓存
-        org.yanbwe.raritycore.cache.RenderCacheManager.clearAllCache();
-        
-        // 重新加载配置
-        org.yanbwe.raritycore.config.FinalRarityConfigFolderLoader.loadFinalRarityConfigFolder();
-        org.yanbwe.raritycore.config.RarityConfigLoader.loadConfigRarityData();
-        
+        // 走统一重载事务：候选解析、一次缓存失效、一次修订/同步。
+        org.yanbwe.raritycore.service.ConfigReloadService.reloadFromCommand(source);
         source.sendSuccess(() -> Component.translatable("rarity.core.optimization_completed").withStyle(ChatFormatting.GREEN), false);
         return 1;
     }

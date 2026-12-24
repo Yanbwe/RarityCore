@@ -45,6 +45,27 @@ public interface RarityCoreWrapper {
         }
     }
 
+    @Info("注册物品稀有度（直接传入 Item，默认同步到客户端）")
+    static void registerRarity(Item item, int rarity) {
+        if (item != null) {
+            RarityCoreAPI.registerRarity(item, rarity);
+        }
+    }
+
+    @Info("注册物品稀有度（直接传入 Item，可选是否同步）")
+    static void registerRarity(Item item, int rarity, boolean sync) {
+        if (item != null) {
+            RarityCoreAPI.registerRarity(item, rarity, sync);
+        }
+    }
+
+    @Info("删除物品稀有度注册（直接传入 Item）")
+    static void unregisterRarity(Item item) {
+        if (item != null) {
+            RarityCoreAPI.unregisterRarity(item);
+        }
+    }
+
     // ---- 查询 ----
 
     @Info("通过物品 ID 获取稀有度等级")
@@ -72,6 +93,11 @@ public interface RarityCoreWrapper {
         return RarityCoreAPI.getRarityColor(rarity);
     }
 
+    @Info("getColor 的别名：获取稀有度等级对应的 RGB 颜色")
+    static int getRarityColor(int rarity) {
+        return RarityCoreAPI.getRarityColor(rarity);
+    }
+
     @Info("获取稀有度等级默认 RGB 颜色")
     static int getDefaultColor(int rarity) {
         return RarityCoreAPI.getRarityRgbColor(rarity);
@@ -86,6 +112,11 @@ public interface RarityCoreWrapper {
 
     @Info("获取稀有度等级的纹理路径")
     static String getTexture(int rarity) {
+        return RarityCoreAPI.getRarityTexture(rarity);
+    }
+
+    @Info("getTexture 的别名：获取稀有度等级的纹理路径")
+    static String getRarityTexture(int rarity) {
         return RarityCoreAPI.getRarityTexture(rarity);
     }
 
@@ -111,6 +142,16 @@ public interface RarityCoreWrapper {
     @Info("检查该等级是否启用工具提示")
     static boolean isTooltipEnabled(int rarity) {
         return RarityCoreAPI.isLevelTooltipEnabled(rarity);
+    }
+
+    @Info("isTooltipEnabled 的别名：检查该等级是否启用工具提示")
+    static boolean isLevelTooltipEnabled(int rarity) {
+        return RarityCoreAPI.isLevelTooltipEnabled(rarity);
+    }
+
+    @Info("isRendererEnabled 的别名：检查该等级是否启用边框渲染")
+    static boolean isLevelRendererEnabled(int rarity) {
+        return RarityCoreAPI.isLevelRendererEnabled(rarity);
     }
 
     // ---- V14 视觉表现查询 ----

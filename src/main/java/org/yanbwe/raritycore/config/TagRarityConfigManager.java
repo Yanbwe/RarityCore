@@ -39,10 +39,7 @@ public class TagRarityConfigManager {
     private static final Path CONFIG_DIR = Paths.get(RarityConstants.CONFIG_DIR_PARENT).resolve(RarityConstants.CONFIG_DIR_NAME);
     private static final Path CONFIG_FILE = CONFIG_DIR.resolve(RarityConstants.TAG_RARITY_CONFIG_FILE_NAME);
 
-    /** Tag 到稀有度的映射（加载后不再变化，用 volatile 保证可见性） */
-    private static volatile List<TagRule> loadedRules = new ArrayList<>();
-
-    /** 物品稀有度缓存：避免每次查询都迭代所有规则，按稀有度降序存储规则以便提前返回 */
+    /** 单个 volatile 快照：查询与同步永远看到同一组完整规则。 */
     private static volatile TagRule[] sortedRules = new TagRule[0];
 
     public static class TagRule {
@@ -111,17 +108,14 @@ public class TagRarityConfigManager {
                         RarityCore.LOGGER.warn("Invalid tag rule: tag={}, rarity={}, error={}", tagStr, rarity, t.getMessage());
                     }
                 }
-                loadedRules = rules;
-                // 按稀有度降序排列：高稀有度优先匹配，找到第一个即可返回
+                // 完整解析成功后一次发布；高稀有度优先匹配，找到第一个即可返回
                 sortedRules = rules.stream()
                     .sorted(Comparator.comparingInt((TagRule r) -> r.rarity).reversed())
                     .toArray(TagRule[]::new);
                 RarityCore.LOGGER.info("Loaded {} tag rarity rules", rules.size());
             }
         } catch (Exception e) {
-            RarityCore.LOGGER.error("Error loading TagRarity config, using empty rules", e);
-            loadedRules = new ArrayList<>();
-            sortedRules = new TagRule[0];
+            RarityCore.LOGGER.error("Error loading TagRarity config; retaining previous rules", e);
         }
     }
 
@@ -162,7 +156,6 @@ public class TagRarityConfigManager {
     @OnlyIn(Dist.CLIENT)
     public static void applySyncedRules(List<RaritySyncPacket.TagRuleEntry> entries) {
         if (entries == null || entries.isEmpty()) {
-            loadedRules = new ArrayList<>();
             sortedRules = new TagRule[0];
             RarityCore.LOGGER.debug("TagRarity: applied empty synced rules (cleared)");
             return;
@@ -180,7 +173,6 @@ public class TagRarityConfigManager {
                     entry.tagLocation(), entry.rarity(), t.getMessage());
             }
         }
-        loadedRules = rules;
         sortedRules = rules.stream()
             .sorted(Comparator.comparingInt((TagRule r) -> r.rarity).reversed())
             .toArray(TagRule[]::new);

@@ -43,10 +43,23 @@ public class EditModeEventHandler {
     private static long lastEditClickTime = 0;
     private static final long EDIT_CLICK_COOLDOWN_MS = 200;
 
+    /** 退出世界后恢复面板默认位置与所有瞬时输入状态。 */
+    public static void resetPanelState() {
+        panelCollapsed = false;
+        panelX = 4;
+        panelY = 4;
+        pressMouseX = 0;
+        pressMouseY = 0;
+        pressedInPanel = false;
+        dragging = false;
+        lastEditClickTime = 0;
+    }
+
     // ---- Key Input ----
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public static void onKeyInput(ScreenEvent.KeyPressed.Pre event) {
+        if (!EditModeManager.isEditModeEnabled()) return;
         if (isCtrlPressed()) {
             if (isNumberKey(event.getKeyCode())) {
                 handleNumberKeyPress(event.getKeyCode());

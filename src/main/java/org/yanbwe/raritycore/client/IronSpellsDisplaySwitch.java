@@ -4,7 +4,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.item.ItemStack;
 import org.yanbwe.raritycore.cache.RenderCacheManager;
 import org.yanbwe.raritycore.config.ClientConfigManager;
-import org.yanbwe.raritycore.config.RarityStyleConfigManager;
+import org.yanbwe.raritycore.registry.RarityRegistry;
 
 /**
  * 铁魔法（Iron's Spellbooks）稀有度联动的<b>客户端显示开关</b>。
@@ -68,6 +68,6 @@ public final class IronSpellsDisplaySwitch {
         if (cached != null) {
             return cached;
         }
-        return RarityStyleConfigManager.getDefaultsNoRarityDefaultRarity();
+        return RarityRegistry.getNoRarityDefault();
     }
 }

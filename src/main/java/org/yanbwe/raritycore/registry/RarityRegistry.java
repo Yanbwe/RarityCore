@@ -14,104 +14,395 @@ import org.yanbwe.raritycore.RarityCore;
 import org.yanbwe.raritycore.compat.CompatibilityChecker;
 import org.yanbwe.raritycore.event.RarityChangeEvent;
 import org.yanbwe.raritycore.event.RarityQueryEvent;
+import org.yanbwe.raritycore.event.RarityRegistryChangedEvent;
 import org.yanbwe.raritycore.network.ChangeOperation;
+import org.yanbwe.raritycore.network.DelayedSyncManager;
 import org.yanbwe.raritycore.network.SyncBatchManager;
 import org.yanbwe.raritycore.network.SyncManager;
 import org.yanbwe.raritycore.util.RarityConstants;
+import org.yanbwe.raritycore.util.ServerThreadExecutor;
 
 import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class RarityRegistry {
 
-    // 物品稀有度映射（来自 FinalRarity.json、数据包等用户手动配置）
+    // 兼容镜像：仅供仍直接读取旧字段的外部代码使用，内部读取一律使用不可变快照。
     public static final ConcurrentHashMap<ResourceLocation, Integer> ITEM_RARITY_MAP = new ConcurrentHashMap<>();
 
-    // 自动计算的稀有度映射（来自 auto_rarity.json，优先级低于 ITEM_RARITY_MAP）
-    private static final ConcurrentHashMap<ResourceLocation, Integer> AUTO_RARITY_MAP = new ConcurrentHashMap<>();
+    private static volatile Map<ResourceLocation, Integer> DATA_PACK_RARITIES = Map.of();
+    private static volatile RarityManualLayer manualLayer = RarityManualLayer.empty();
+    private static volatile Map<ResourceLocation, Integer> EFFECTIVE_MANUAL = Map.of();
+    private static volatile Map<ResourceLocation, Integer> AUTO_RARITIES = Map.of();
+    private static volatile boolean CLIENT_SYNC_ACTIVE = false;
+    /** Client-side default override from the latest authoritative full packet; null means use local style. */
+    private static volatile Integer syncedNoRarityDefaultOverride = null;
+    private static final Object LAYER_LOCK = new Object();
 
-    // 放入自动计算的稀有度配置
+    private static boolean isValidItemId(ResourceLocation itemId) {
+        if (itemId == null || itemId.equals(ForgeRegistries.ITEMS.getDefaultKey())) return false;
+        Item item = ForgeRegistries.ITEMS.getValue(itemId);
+        return item != null;
+    }
+
+    /** Compatibility wrapper; auto-layer writers publish one authoritative commit. */
     public static void putAutoRarity(ResourceLocation itemId, int rarity) {
-        AUTO_RARITY_MAP.put(itemId, rarity);
+        if (itemId == null || rarity < RarityConstants.MIN_RARITY) return;
+        Map<ResourceLocation, Integer> next = new HashMap<>(AUTO_RARITIES);
+        next.put(itemId, rarity);
+        replaceAutoRarities(next);
     }
 
-    // 移除自动计算的稀有度配置
     public static void removeAutoRarity(ResourceLocation itemId) {
-        AUTO_RARITY_MAP.remove(itemId);
+        if (itemId == null || !AUTO_RARITIES.containsKey(itemId)) return;
+        Map<ResourceLocation, Integer> next = new HashMap<>(AUTO_RARITIES);
+        next.remove(itemId);
+        replaceAutoRarities(next);
     }
 
-    // 注册物品的稀有度等级，不注册视为最低档位
     public static void register(@Nullable Item item, int rarity) {
         register(item, rarity, true);
     }
 
-    // 注册物品的稀有度等级，可选是否同步到客户端
     public static void register(@Nullable Item item, int rarity, boolean syncToClients) {
-        if (item != null) {
-            ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(item);
-            if (itemId != null && !itemId.equals(ForgeRegistries.ITEMS.getDefaultKey())) {
-                Integer oldRarity = ITEM_RARITY_MAP.put(itemId, rarity);
+        if (item == null) return;
+        if (rarity < RarityConstants.MIN_RARITY) {
+            RarityCore.LOGGER.warn("Ignored invalid rarity {} for item {}", rarity, item);
+            return;
+        }
+        ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(item);
+        if (itemId == null || itemId.equals(ForgeRegistries.ITEMS.getDefaultKey())) return;
+        ServerThreadExecutor.run(() -> commitSingleRegister(item, itemId, rarity, syncToClients));
+    }
 
+    private static void commitSingleRegister(Item item, ResourceLocation itemId, int rarity, boolean syncToClients) {
+        Integer oldRarity;
+        boolean visibleChanged;
+        synchronized (LAYER_LOCK) {
+            oldRarity = EFFECTIVE_MANUAL.get(itemId);
+            manualLayer = manualLayer.toBuilder().put(itemId, rarity).build();
+            rebuildEffectiveManual();
+            visibleChanged = !Objects.equals(oldRarity, rarity);
+        }
+        if (!visibleChanged) return;
 
-                RarityChangeEvent.ChangeType changeType = (oldRarity == null) ?
-                    RarityChangeEvent.ChangeType.REGISTER : RarityChangeEvent.ChangeType.UPDATE;
-                MinecraftForge.EVENT_BUS.post(new RarityChangeEvent(item, oldRarity, rarity, changeType));
-
-
-
-                if (syncToClients) {
-                    if (oldRarity == null) {
-                        enqueueChange(new ChangeOperation(ChangeOperation.OperationType.ADD, itemId, rarity));
-                    } else {
-                        enqueueChange(new ChangeOperation(ChangeOperation.OperationType.UPDATE, itemId, rarity));
-                    }
-                }
-            }
+        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        SyncManager.bumpConfigVersion();
+        RarityChangeEvent.ChangeType changeType = oldRarity == null
+                ? RarityChangeEvent.ChangeType.REGISTER : RarityChangeEvent.ChangeType.UPDATE;
+        MinecraftForge.EVENT_BUS.post(new RarityChangeEvent(item, oldRarity, rarity, changeType));
+        if (syncToClients) {
+            enqueueChange(new ChangeOperation(oldRarity == null
+                    ? ChangeOperation.OperationType.ADD : ChangeOperation.OperationType.UPDATE, itemId, rarity));
         }
     }
 
-
-
-    // 删除物品的稀有度注册
     public static void unregister(@Nullable Item item, boolean syncToClients) {
-        if (item != null) {
-            ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(item);
-            if (itemId != null && !itemId.equals(ForgeRegistries.ITEMS.getDefaultKey())) {
-                Integer removedRarity = ITEM_RARITY_MAP.remove(itemId);
+        if (item == null) return;
+        ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(item);
+        if (itemId == null || itemId.equals(ForgeRegistries.ITEMS.getDefaultKey())) return;
+        ServerThreadExecutor.run(() -> commitSingleUnregister(item, itemId, syncToClients));
+    }
 
+    private static void commitSingleUnregister(Item item, ResourceLocation itemId, boolean syncToClients) {
+        Integer oldRarity;
+        Integer newRarity;
+        synchronized (LAYER_LOCK) {
+            // 只删除显式手工条目；数据包层与墓碑不动。移除后可能回退到数据包稀有度。
+            if (!manualLayer.entries().containsKey(itemId)) return;
+            oldRarity = EFFECTIVE_MANUAL.get(itemId);
+            manualLayer = manualLayer.toBuilder().remove(itemId).build();
+            rebuildEffectiveManual();
+            newRarity = EFFECTIVE_MANUAL.get(itemId);
+        }
+        if (Objects.equals(oldRarity, newRarity)) return;
 
-                if (removedRarity != null) {
-                    MinecraftForge.EVENT_BUS.post(new RarityChangeEvent(
-                        item, removedRarity, null, RarityChangeEvent.ChangeType.REMOVE));
-                }
-
-
-
-                if (syncToClients) {
-                    if (removedRarity != null) {
-                        enqueueChange(new ChangeOperation(ChangeOperation.OperationType.DELETE, itemId, null));
-                    }
-                }
-            }
+        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        SyncManager.bumpConfigVersion();
+        MinecraftForge.EVENT_BUS.post(new RarityChangeEvent(
+                item, oldRarity, newRarity, newRarity == null
+                        ? RarityChangeEvent.ChangeType.REMOVE : RarityChangeEvent.ChangeType.UPDATE));
+        if (syncToClients) {
+            ChangeOperation.OperationType type = newRarity == null
+                    ? ChangeOperation.OperationType.DELETE
+                    : oldRarity == null ? ChangeOperation.OperationType.ADD : ChangeOperation.OperationType.UPDATE;
+            enqueueChange(new ChangeOperation(type, itemId, newRarity));
         }
     }
 
     /**
-     * 把变更操作放入批量缓冲，并响应缓冲区发出的"请立即排空"信号。
-     *
-     * <p>{@link SyncManager#addChangeOperation} 的返回值此前被所有调用方忽略，因此
-     * {@code SyncBatchManager} 在积压达阈值时发出的立即排空请求无人响应。这里统一处理：
-     * 请求排空时调用 {@link org.yanbwe.raritycore.network.DelayedSyncManager#flushPendingOperations()}，
-     * 该方法只向单线程执行器提交任务，不会阻塞、也不会与当前持有的批量锁重入。</p>
+     * Atomically applies a batch of manual changes. Zero is a tombstone; any negative value rejects
+     * the complete batch before anything is published. Off-thread callers are queued to the server thread.
+     * @return false when the batch is null or invalid and was not scheduled
      */
-    private static void enqueueChange(ChangeOperation operation) {
-        if (SyncBatchManager.addOperation(operation)) {
-            org.yanbwe.raritycore.network.DelayedSyncManager.flushPendingOperations();
+    public static boolean registerBatch(Map<ResourceLocation, Integer> rarities, boolean syncToClients) {
+        if (rarities == null) return false;
+        Map<ResourceLocation, Integer> copy = new LinkedHashMap<>();
+        for (Map.Entry<ResourceLocation, Integer> entry : rarities.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null || entry.getValue() < 0
+                    || !isValidItemId(entry.getKey())) {
+                RarityCore.LOGGER.warn("Rejected invalid rarity batch entry {}={}", entry.getKey(), entry.getValue());
+                return false;
+            }
+            copy.put(entry.getKey(), entry.getValue());
+        }
+        return ServerThreadExecutor.run(() -> commitManualBatch(copy, syncToClients));
+    }
+
+    private static void commitManualBatch(Map<ResourceLocation, Integer> rarities, boolean syncToClients) {
+        Map<ResourceLocation, RarityRegistryChangedEvent.RarityChange> changes = new LinkedHashMap<>();
+        synchronized (LAYER_LOCK) {
+            Map<ResourceLocation, Integer> before = EFFECTIVE_MANUAL;
+            RarityManualLayer.Builder builder = manualLayer.toBuilder();
+            for (Map.Entry<ResourceLocation, Integer> entry : rarities.entrySet()) {
+                builder.put(entry.getKey(), entry.getValue());
+            }
+            manualLayer = builder.build();
+            rebuildEffectiveManual();
+            for (ResourceLocation id : rarities.keySet()) {
+                Integer oldValue = before.get(id);
+                Integer newValue = EFFECTIVE_MANUAL.get(id);
+                if (!Objects.equals(oldValue, newValue)) {
+                    changes.put(id, new RarityRegistryChangedEvent.RarityChange(oldValue, newValue));
+                }
+            }
+        }
+        if (changes.isEmpty()) return;
+
+        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        SyncManager.bumpConfigVersion();
+        MinecraftForge.EVENT_BUS.post(new RarityRegistryChangedEvent(
+                Collections.unmodifiableMap(new LinkedHashMap<>(changes))));
+        if (syncToClients) {
+            for (Map.Entry<ResourceLocation, RarityRegistryChangedEvent.RarityChange> entry : changes.entrySet()) {
+                RarityRegistryChangedEvent.RarityChange change = entry.getValue();
+                ChangeOperation.OperationType type = change.oldRarity == null
+                        ? ChangeOperation.OperationType.ADD
+                        : change.newRarity == null ? ChangeOperation.OperationType.DELETE : ChangeOperation.OperationType.UPDATE;
+                SyncBatchManager.addOperation(new ChangeOperation(type, entry.getKey(), change.newRarity));
+            }
+            DelayedSyncManager.flushPendingOperations();
         }
     }
 
+    /**
+     * Puts a validated change into the batch buffer and reacts to its immediate-flush signal.
+     */
+    private static void enqueueChange(ChangeOperation operation) {
+        if (SyncBatchManager.addOperation(operation)) {
+            DelayedSyncManager.flushPendingOperations();
+        }
+    }
 
+    private static void rebuildEffectiveManual() {
+        Map<ResourceLocation, Integer> next = new HashMap<>(DATA_PACK_RARITIES);
+        next.putAll(manualLayer.entries());
+        for (ResourceLocation removed : manualLayer.tombstones()) {
+            next.remove(removed);
+        }
+        Map<ResourceLocation, Integer> snapshot = Collections.unmodifiableMap(next);
+        EFFECTIVE_MANUAL = snapshot;
+        // Legacy mirror only. External readers may observe the two CHM mutations; never read it internally.
+        ITEM_RARITY_MAP.clear();
+        ITEM_RARITY_MAP.putAll(snapshot);
+    }
 
+    public static RarityManualLayer getManualLayer() {
+        return manualLayer;
+    }
+
+    /** Server-thread data-pack commit: snapshot is already validated; publishes one revision + full sync. */
+    public static boolean replaceDataPackRarities(Map<ResourceLocation, Integer> rarities) {
+        Map<ResourceLocation, Integer> copy = new LinkedHashMap<>();
+        if (rarities != null) {
+            rarities.forEach((id, value) -> {
+                if (isValidItemId(id) && value != null && value >= RarityConstants.MIN_RARITY) copy.put(id, value);
+            });
+        }
+        final Map<ResourceLocation, Integer> snapshot = Collections.unmodifiableMap(copy);
+        ServerThreadExecutor.run(() -> commitDataPackRarities(snapshot));
+        return true;
+    }
+
+    private static void commitDataPackRarities(Map<ResourceLocation, Integer> next) {
+        if (CLIENT_SYNC_ACTIVE) return;
+        Map<ResourceLocation, Integer> before;
+        Map<ResourceLocation, Integer> after;
+        synchronized (LAYER_LOCK) {
+            if (next.equals(DATA_PACK_RARITIES)) return;
+            before = EFFECTIVE_MANUAL;
+            DATA_PACK_RARITIES = next;
+            rebuildEffectiveManual();
+            after = EFFECTIVE_MANUAL;
+        }
+        Map<ResourceLocation, RarityRegistryChangedEvent.RarityChange> changes = effectiveDiff(before, after);
+        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        SyncManager.bumpConfigVersion();
+        MinecraftForge.EVENT_BUS.post(new RarityRegistryChangedEvent(changes));
+        syncRarityToClients();
+    }
+
+    private static Map<ResourceLocation, RarityRegistryChangedEvent.RarityChange> effectiveDiff(
+            Map<ResourceLocation, Integer> before, Map<ResourceLocation, Integer> after) {
+        Map<ResourceLocation, RarityRegistryChangedEvent.RarityChange> changes = new LinkedHashMap<>();
+        java.util.Set<ResourceLocation> ids = new java.util.HashSet<>(before.keySet());
+        ids.addAll(after.keySet());
+        for (ResourceLocation id : ids) {
+            Integer oldValue = before.get(id);
+            Integer newValue = after.get(id);
+            if (!Objects.equals(oldValue, newValue)) {
+                changes.put(id, new RarityRegistryChangedEvent.RarityChange(oldValue, newValue));
+            }
+        }
+        return changes;
+    }
+
+    private static Map<ResourceLocation, Integer> sanitizeAuto(Map<ResourceLocation, Integer> rarities) {
+        Map<ResourceLocation, Integer> auto = new LinkedHashMap<>();
+        if (rarities != null) {
+            rarities.forEach((id, value) -> {
+                if (isValidItemId(id) && value != null && value >= RarityConstants.MIN_RARITY) auto.put(id, value);
+            });
+        }
+        return Collections.unmodifiableMap(auto);
+    }
+
+    /**
+     * Server-side auto-layer commit. Routes to the owning server thread; the whole map is replaced
+     * atomically and clients get an authoritative full snapshot because incremental ops carry only manual changes.
+     */
+    public static boolean replaceAutoRarities(Map<ResourceLocation, Integer> rarities) {
+        Map<ResourceLocation, Integer> snapshot = sanitizeAuto(rarities);
+        ServerThreadExecutor.run(() -> commitAutoRarities(snapshot, true));
+        return true;
+    }
+
+    private static void commitAutoRarities(Map<ResourceLocation, Integer> next, boolean publish) {
+        if (publish && CLIENT_SYNC_ACTIVE) return;
+        synchronized (LAYER_LOCK) {
+            if (next.equals(AUTO_RARITIES)) return;
+            AUTO_RARITIES = next;
+        }
+        if (!publish) return;
+        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        SyncManager.bumpConfigVersion();
+        syncRarityToClients();
+    }
+
+    public static boolean applyConfigReload(RarityManualLayer nextManual, Map<ResourceLocation, Integer> nextAuto) {
+        final RarityManualLayer manualCandidate = nextManual;
+        final Map<ResourceLocation, Integer> autoCandidate = nextAuto == null ? null : sanitizeAuto(nextAuto);
+        final boolean[] changed = {false};
+        ServerThreadExecutor.run(() -> changed[0] = commitConfigReload(manualCandidate, autoCandidate));
+        return changed[0];
+    }
+
+    private static boolean commitConfigReload(RarityManualLayer nextManual, Map<ResourceLocation, Integer> nextAuto) {
+        if (CLIENT_SYNC_ACTIVE) return false;
+        Map<ResourceLocation, Integer> before;
+        Map<ResourceLocation, Integer> after;
+        synchronized (LAYER_LOCK) {
+            RarityManualLayer manual = nextManual != null ? nextManual : manualLayer;
+            Map<ResourceLocation, Integer> auto = nextAuto != null ? nextAuto : AUTO_RARITIES;
+            boolean changed = !manual.entries().equals(manualLayer.entries())
+                    || !manual.tombstones().equals(manualLayer.tombstones())
+                    || !auto.equals(AUTO_RARITIES);
+            if (!changed) return false;
+            before = EFFECTIVE_MANUAL;
+            manualLayer = manual;
+            AUTO_RARITIES = auto;
+            rebuildEffectiveManual();
+            after = EFFECTIVE_MANUAL;
+        }
+        Map<ResourceLocation, RarityRegistryChangedEvent.RarityChange> changes = effectiveDiff(before, after);
+        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        SyncManager.bumpConfigVersion();
+        MinecraftForge.EVENT_BUS.post(new RarityRegistryChangedEvent(changes));
+        return true;
+    }
+
+    public static Map<ResourceLocation, Integer> getItemRarityMap() {
+        return EFFECTIVE_MANUAL;
+    }
+
+    public static Integer getEffectiveManualRarity(ResourceLocation itemId) {
+        return itemId == null ? null : EFFECTIVE_MANUAL.get(itemId);
+    }
+
+    public static Integer getManualRarity(ResourceLocation itemId) {
+        return itemId == null ? null : manualLayer.entries().get(itemId);
+    }
+
+    public static void replaceSyncedManualRarities(Map<ResourceLocation, Integer> data) {
+        synchronized (LAYER_LOCK) {
+            CLIENT_SYNC_ACTIVE = true;
+            DATA_PACK_RARITIES = Map.of();
+            RarityManualLayer.Builder builder = RarityManualLayer.builder();
+            if (data != null) {
+                data.forEach((id, value) -> {
+                    if (isValidItemId(id) && value != null && value >= RarityConstants.MIN_RARITY) builder.put(id, value);
+                });
+            }
+            manualLayer = builder.build();
+            rebuildEffectiveManual();
+        }
+    }
+
+    public static boolean isClientSyncActive() {
+        return CLIENT_SYNC_ACTIVE;
+    }
+
+    public static void clearClientSyncState() {
+        synchronized (LAYER_LOCK) {
+            if (!CLIENT_SYNC_ACTIVE) return;
+            CLIENT_SYNC_ACTIVE = false;
+            DATA_PACK_RARITIES = Map.of();
+            AUTO_RARITIES = Map.of();
+            manualLayer = RarityManualLayer.empty();
+            syncedNoRarityDefaultOverride = null;
+            rebuildEffectiveManual();
+        }
+    }
+
+    /** Remote-client override applied only by a verified full snapshot; integrated hosts keep their server authority. */
+    public static void applySyncedNoRarityDefault(int value) {
+        if (value >= RarityConstants.MIN_RARITY) syncedNoRarityDefaultOverride = value;
+    }
+
+    public static void clearSyncedNoRarityDefault() {
+        syncedNoRarityDefaultOverride = null;
+    }
+
+    public static boolean applySyncedIncrementalChanges(List<ChangeOperation> operations) {
+        if (operations == null || operations.isEmpty()) return false;
+        synchronized (LAYER_LOCK) {
+            RarityManualLayer.Builder builder = manualLayer.toBuilder();
+            for (ChangeOperation op : operations) {
+                if (op == null || op.getItemId() == null) continue;
+                switch (op.getType()) {
+                    case ADD, UPDATE -> {
+                        if (isValidItemId(op.getItemId()) && op.getRarity() != null && op.getRarity() >= RarityConstants.MIN_RARITY) {
+                            builder.put(op.getItemId(), op.getRarity());
+                        }
+                    }
+                    case DELETE -> { if (isValidItemId(op.getItemId())) builder.remove(op.getItemId()); }
+                }
+            }
+            RarityManualLayer next = builder.build();
+            boolean changed = !next.entries().equals(manualLayer.entries()) || !next.tombstones().equals(manualLayer.tombstones());
+            manualLayer = next;
+            rebuildEffectiveManual();
+            return changed;
+        }
+    }
 
     // 获取物品的稀有度等级（标准化版本，小于 1 钳制为 1）
     public static @NotNull Integer getNormalizedRarity(@Nullable Item item) {
@@ -178,7 +469,9 @@ public class RarityRegistry {
     }
 
     // 获取未配置稀有度物品的默认等级（来自 RarityStyle 配置 defaults.noRarity.defaultRarity）
-    private static int getNoRarityDefault() {
+    public static int getNoRarityDefault() {
+        Integer synced = syncedNoRarityDefaultOverride;
+        if (synced != null) return synced;
         try {
             return org.yanbwe.raritycore.config.RarityStyleConfigManager.getDefaultsNoRarityDefaultRarity();
         } catch (Exception ignored) {
@@ -188,12 +481,12 @@ public class RarityRegistry {
 
     // 从物品 ID 解析稀有度（注册表 > 自动计算 > 原版映射）
     private static @NotNull Integer getRarityFromItemId(ResourceLocation itemId, Item item) {
-        Integer rarity = ITEM_RARITY_MAP.get(itemId);
+        Integer rarity = EFFECTIVE_MANUAL.get(itemId);
         if (rarity != null) {
             return rarity;
         }
 
-        rarity = AUTO_RARITY_MAP.get(itemId);
+        rarity = AUTO_RARITIES.get(itemId);
         if (rarity != null) {
             return rarity;
         }
@@ -259,7 +552,7 @@ public class RarityRegistry {
             }
         }
 
-        Integer rarity = ITEM_RARITY_MAP.get(itemId);
+        Integer rarity = EFFECTIVE_MANUAL.get(itemId);
         if (rarity != null) {
             result = rarity;
             source = "registry";
@@ -273,7 +566,7 @@ public class RarityRegistry {
             return fireQueryEvent(itemStack, result, source);
         }
 
-        rarity = AUTO_RARITY_MAP.get(itemId);
+        rarity = AUTO_RARITIES.get(itemId);
         if (rarity != null) {
             result = rarity;
             source = "auto";
@@ -329,7 +622,7 @@ public class RarityRegistry {
             return false;
         }
 
-        if (ITEM_RARITY_MAP.containsKey(itemId)) {
+        if (EFFECTIVE_MANUAL.containsKey(itemId)) {
             return true;
         }
 
@@ -425,11 +718,6 @@ public class RarityRegistry {
     }
 
 
-    // 获取物品稀有度映射
-    public static java.util.Map<net.minecraft.resources.ResourceLocation, Integer> getItemRarityMap() {
-        return ITEM_RARITY_MAP;
-    }
-
     // 返回所有被解析为指定稀有度等级的物品
     public static java.util.List<Item> getItemsByRarity(int rarity) {
         java.util.List<Item> result = new java.util.ArrayList<>();
@@ -441,9 +729,6 @@ public class RarityRegistry {
         return java.util.Collections.unmodifiableList(result);
     }
 
-
-
-    // 返回所有被解析为指定稀有度等级的物品 ID
     public static java.util.List<ResourceLocation> getItemIdsByRarity(int rarity) {
         java.util.List<ResourceLocation> result = new java.util.ArrayList<>();
         for (Item item : ForgeRegistries.ITEMS.getValues()) {
@@ -454,20 +739,14 @@ public class RarityRegistry {
         return java.util.Collections.unmodifiableList(result);
     }
 
-
-
-    // 返回当前出现过的稀有度等级集合
     public static java.util.Set<Integer> getConfiguredRarities() {
         java.util.Set<Integer> result = new java.util.HashSet<>();
-        result.addAll(ITEM_RARITY_MAP.values());
-        result.addAll(AUTO_RARITY_MAP.values());
+        result.addAll(EFFECTIVE_MANUAL.values());
+        result.addAll(AUTO_RARITIES.values());
         result.add(getNoRarityDefault());
         return java.util.Collections.unmodifiableSet(result);
     }
 
-
-
-    // 返回所有被解析为指定稀有度等级集合中任一等级的物品
     public static java.util.List<Item> getItemsByRarities(java.util.Set<Integer> rarities) {
         java.util.List<Item> result = new java.util.ArrayList<>();
         if (rarities == null || rarities.isEmpty()) {
@@ -481,9 +760,6 @@ public class RarityRegistry {
         return java.util.Collections.unmodifiableList(result);
     }
 
-
-
-    // 返回被解析为指定稀有度等级的物品数量
     public static int getRarityCount(int rarity) {
         int count = 0;
         for (Item item : ForgeRegistries.ITEMS.getValues()) {
@@ -494,68 +770,48 @@ public class RarityRegistry {
         return count;
     }
 
-
-
     // 返回当前全部已解析稀有度等级的快照（显式配置与自动计算合并，含无稀有度默认等级）
     public static java.util.Map<ResourceLocation, Integer> getAllRarityEntries() {
-        java.util.Map<ResourceLocation, Integer> result = new java.util.HashMap<>();
-        result.putAll(AUTO_RARITY_MAP);
-        result.putAll(ITEM_RARITY_MAP);
+        java.util.Map<ResourceLocation, Integer> result = new java.util.HashMap<>(AUTO_RARITIES);
+        result.putAll(EFFECTIVE_MANUAL);
         return java.util.Collections.unmodifiableMap(result);
     }
 
-
-
-    // 获取自动计算的稀有度映射
-    public static java.util.Map<net.minecraft.resources.ResourceLocation, Integer> getAutoRarityMap() {
-        return AUTO_RARITY_MAP;
+    // 获取自动计算的稀有度映射（不可变快照）
+    public static java.util.Map<ResourceLocation, Integer> getAutoRarityMap() {
+        return AUTO_RARITIES;
     }
 
     // 应用来自服务端同步的自动稀有度映射（仅客户端）
-    public static void applySyncedAutoRarity(java.util.Map<net.minecraft.resources.ResourceLocation, Integer> autoRarityMap) {
-        AUTO_RARITY_MAP.clear();
-        if (autoRarityMap != null) {
-            AUTO_RARITY_MAP.putAll(autoRarityMap);
+    public static void applySyncedAutoRarity(java.util.Map<ResourceLocation, Integer> autoRarityMap) {
+        synchronized (LAYER_LOCK) {
+            AUTO_RARITIES = sanitizeAuto(autoRarityMap);
         }
     }
 
-
-
     // 同步稀有度数据到客户端
     public static void syncRarityToClients() {
-        SyncManager.syncRarityToClients(ITEM_RARITY_MAP, AUTO_RARITY_MAP,
+        SyncManager.syncRarityToClients(getItemRarityMap(), getAutoRarityMap(),
             org.yanbwe.raritycore.config.TagRarityConfigManager.getSyncedRules());
     }
-
-
 
     public static void syncRarityToClientsWithRetry() {
-        SyncManager.syncRarityToClientsWithRetry(ITEM_RARITY_MAP, AUTO_RARITY_MAP,
+        SyncManager.syncRarityToClientsWithRetry(getItemRarityMap(), getAutoRarityMap(),
             org.yanbwe.raritycore.config.TagRarityConfigManager.getSyncedRules());
     }
-
-
 
     // 同步增量变更到客户端
     public static void syncIncrementalChangesToClients() {
         SyncManager.syncIncrementalChangesToClients();
     }
 
-
-
     // 同步增量变更到客户端（带重试机制）
     public static void syncIncrementalChangesToClientsWithRetry() {
         SyncManager.syncIncrementalChangesToClientsWithRetry();
     }
 
-
-
     // 获取待处理的变更操作数量
     public static int getPendingChangeCount() {
         return SyncManager.getPendingChangeCount();
     }
-
-
-
-
 }

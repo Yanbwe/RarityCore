@@ -193,8 +193,16 @@ tasks.named('processResources', ProcessResources).configure {
         expand replaceProperties + [project: project]
     }}
 
+// 可复现构建：SOURCE_DATE_EPOCH 由发布工作流固定为提交时间，本地未设置时使用当前时间。
+def sourceDateEpoch = System.getenv('SOURCE_DATE_EPOCH')
+def implementationTimestamp = sourceDateEpoch
+        ? java.time.Instant.ofEpochSecond(sourceDateEpoch.toLong()).toString()
+        : new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
+
 // Example for how to get properties into the manifest for reading at runtime.
 tasks.named('jar', Jar).configure {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
     manifest {
         attributes([
                 "Specification-Title": mod_id,
@@ -203,7 +211,7 @@ tasks.named('jar', Jar).configure {
                 "Implementation-Title": project.name,
                 "Implementation-Version": project.jar.archiveVersion,
                 "Implementation-Vendor": mod_authors,
-                "Implementation-Timestamp": new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
+                "Implementation-Timestamp": implementationTimestamp
         ])
     }
 
@@ -241,6 +249,12 @@ apply plugin: 'maven-publish'
 
 java {
     withSourcesJar()
+}
+
+// 源码包使用与主 jar 相同的可复现设置。
+tasks.named('sourcesJar', Jar).configure {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
 }
 
 publishing {

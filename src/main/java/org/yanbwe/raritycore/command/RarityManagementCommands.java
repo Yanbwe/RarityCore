@@ -24,6 +24,7 @@ import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 
 /**
  * 稀有度管理命令类
@@ -36,7 +37,7 @@ public class RarityManagementCommands {
         dispatcher.register(Commands.literal("raritycore")
             .requires(source -> source.hasPermission(2))
             .then(Commands.literal("sethand")
-                .then(Commands.argument("rarity", IntegerArgumentType.integer())
+                .then(Commands.argument("rarity", IntegerArgumentType.integer(1))
                     .executes(context -> setHandRarity(
                         context.getSource(),
                         IntegerArgumentType.getInteger(context, "rarity")
@@ -56,7 +57,7 @@ public class RarityManagementCommands {
             )
             .then(Commands.literal("setrarity")
                 .then(Commands.argument("item", ResourceLocationArgument.id())
-                    .then(Commands.argument("rarity", IntegerArgumentType.integer())
+                    .then(Commands.argument("rarity", IntegerArgumentType.integer(1))
                         .executes(context -> setItemRarity(
                             context.getSource(),
                             ResourceLocationArgument.getId(context, "item"),
@@ -92,11 +93,13 @@ public class RarityManagementCommands {
                 return 0;
             }
             
-            // 注册稀有度(不自动同步,因为后面会手动同步)
+            // 先持久化，成功后才提交内存层与同步
+            if (!saveRarityToConfig(itemId.toString(), rarity)) {
+                source.sendFailure(Component.translatable("rarity.core.command_failed").withStyle(ChatFormatting.RED));
+                return 0;
+            }
+
             RarityRegistry.register(item, rarity, false);
-            
-            // 保存到配置文件
-            saveRarityToConfig(itemId.toString(), rarity);
             
             // 增量同步: 将单个操作加入批处理队列，由 DelayedSyncManager 延迟合并发送
             SyncBatchManager.addOperation(new ChangeOperation(
@@ -123,11 +126,13 @@ public class RarityManagementCommands {
             return 0;
         }
         
-        // 注册稀有度(不自动同步,因为后面会手动同步)
+        // 先持久化，成功后才提交内存层与同步
+        if (!saveRarityToConfig(itemId.toString(), rarity)) {
+            source.sendFailure(Component.translatable("rarity.core.command_failed").withStyle(ChatFormatting.RED));
+            return 0;
+        }
+
         RarityRegistry.register(item, rarity, false);
-        
-        // 保存到配置文件
-        saveRarityToConfig(itemId.toString(), rarity);
         
         // 增量同步: 将单个操作加入批处理队列，由 DelayedSyncManager 延迟合并发送
         SyncBatchManager.addOperation(new ChangeOperation(
@@ -159,11 +164,13 @@ public class RarityManagementCommands {
                 return 0;
             }
             
-            // 删除稀有度(不自动同步,因为后面会手动同步)
+            // 先持久化删除标记，成功后才移除内存层条目
+            if (!saveRarityToConfig(itemId.toString(), 0)) {
+                source.sendFailure(Component.translatable("rarity.core.command_failed").withStyle(ChatFormatting.RED));
+                return 0;
+            }
+
             RarityRegistry.unregister(item, false);
-            
-            // 保存到配置文件(稀有度为0表示删除)
-            saveRarityToConfig(itemId.toString(), 0);
             
             // 增量同步: 将删除操作加入批处理队列
             SyncBatchManager.addOperation(new ChangeOperation(
@@ -190,11 +197,13 @@ public class RarityManagementCommands {
             return 0;
         }
         
-        // 删除稀有度(不自动同步,因为后面会手动同步)
+        // 先持久化删除标记，成功后才移除内存层条目
+        if (!saveRarityToConfig(itemId.toString(), 0)) {
+            source.sendFailure(Component.translatable("rarity.core.command_failed").withStyle(ChatFormatting.RED));
+            return 0;
+        }
+
         RarityRegistry.unregister(item, false);
-        
-        // 保存到配置文件(稀有度为0表示删除)
-        saveRarityToConfig(itemId.toString(), 0);
         
         // 增量同步: 将删除操作加入批处理队列
         SyncBatchManager.addOperation(new ChangeOperation(
@@ -207,8 +216,9 @@ public class RarityManagementCommands {
     
     /**
      * 保存稀有度到配置文件
+     * @return true 仅当新配置已完整写入并原子替换目标文件；损坏文件会先备份并拒绝覆盖
      */
-    public static void saveRarityToConfig(String itemId, int rarity) {
+    public static boolean saveRarityToConfig(String itemId, int rarity) {
         try {
             Path configDir = ConfigManager.getConfigDirPath();
             Files.createDirectories(configDir);
@@ -218,18 +228,20 @@ public class RarityManagementCommands {
             // 读取现有配置
             com.google.gson.JsonObject jsonObject;
             if (Files.exists(configFile)) {
-                String content = Files.readString(configFile);
-                if (!content.trim().isEmpty()) {
+                String content = Files.readString(configFile, StandardCharsets.UTF_8);
+                if (content.trim().isEmpty()) {
+                    jsonObject = new com.google.gson.JsonObject();
+                } else {
                     try {
                         // 使用 JsonParser 解析现有配置
                         jsonObject = com.google.gson.JsonParser.parseString(content).getAsJsonObject();
                     } catch (Exception e) {
-                        // 如果解析失败,创建新的空对象
-                        RarityCore.LOGGER.warn("Failed to parse config file, will recreate", e);
-                        jsonObject = new com.google.gson.JsonObject();
+                        Path backup = configFile.resolveSibling(
+                                configFile.getFileName() + ".corrupt-" + System.currentTimeMillis());
+                        Files.copy(configFile, backup, StandardCopyOption.REPLACE_EXISTING);
+                        RarityCore.LOGGER.error("FinalRarity.json is invalid; backup saved to {}", backup, e);
+                        return false;
                     }
-                } else {
-                    jsonObject = new com.google.gson.JsonObject();
                 }
             } else {
                 jsonObject = new com.google.gson.JsonObject();
@@ -244,9 +256,11 @@ public class RarityManagementCommands {
             try (OutputStreamWriter writer = new OutputStreamWriter(Files.newOutputStream(tmpFile), StandardCharsets.UTF_8)) {
                 gson.toJson(jsonObject, writer);
             }
-            Files.move(tmpFile, configFile, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tmpFile, configFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            return true;
         } catch (IOException e) {
             RarityCore.LOGGER.error("Failed to save rarity config", e);
+            return false;
         }
     }
     

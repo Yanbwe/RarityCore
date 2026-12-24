@@ -8,10 +8,13 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 import net.minecraftforge.registries.ForgeRegistries;
 import org.yanbwe.raritycore.RarityCore;
+import org.yanbwe.raritycore.cache.DualCacheManager;
 import org.yanbwe.raritycore.command.RarityCoreCommands;
+import org.yanbwe.raritycore.nbtmatching.NbtConfigLoader;
 import org.yanbwe.raritycore.network.ChangeOperation;
 import org.yanbwe.raritycore.network.DelayedSyncManager;
 import org.yanbwe.raritycore.network.EditModeRequestPacket;
+import org.yanbwe.raritycore.network.NbtSyncManager;
 import org.yanbwe.raritycore.network.SyncBatchManager;
 import org.yanbwe.raritycore.registry.RarityRegistry;
 
@@ -198,15 +201,18 @@ public class EditModeManager {
     }
 
     private static boolean handleNormalEdit(ResourceLocation itemId, Item item, boolean isSingleplayer) {
+        boolean success = true;
         if (!isSingleplayer) {
             EditModeRequestPacket packet = new EditModeRequestPacket(itemId, currentRarity, false,
                 EditMode.NORMAL.ordinal(), autoReload, ignoreTags);
             EditModeRequestPacket.INSTANCE.sendToServer(packet);
         } else {
-            handleNormalEditServer(itemId, item);
+            success = applyNormalEditServer(itemId, item);
         }
-        forceClientCacheUpdate(item, currentRarity);
-        return true;
+        if (success) {
+            forceClientCacheUpdate(item, currentRarity);
+        }
+        return success;
     }
 
     /** TacZ 物品编辑：写入 editTacZ_<itemId>.json */
@@ -228,7 +234,7 @@ public class EditModeManager {
         }
 
         // 清除 ID 缓存中的旧值，让下次查询重新计算
-        org.yanbwe.raritycore.cache.DualCacheManager.handleConfigReload();
+        DualCacheManager.handleConfigReload();
         return true;
     }
 
@@ -261,6 +267,7 @@ public class EditModeManager {
         String safeValue = nbtValue.replaceAll("[^a-zA-Z0-9_\\-]", "_");
         String fileName = "editTacZ_" + itemId.getNamespace() + "_" + itemId.getPath() + "_" + safeValue;
         java.nio.file.Path nbtDir = org.yanbwe.raritycore.config.ConfigManager.getConfigDirPath().resolve("nbt_matches");
+        boolean written = false;
         try {
             java.nio.file.Files.createDirectories(nbtDir);
             java.nio.file.Path file = nbtDir.resolve(fileName + ".json");
@@ -270,19 +277,37 @@ public class EditModeManager {
                 gson.toJson(root, writer);
             }
             RarityCore.LOGGER.info("Created/Updated TacZ NBT config: {} ({}={})", file, nbtKey, nbtValue);
+            written = true;
         } catch (Exception e) {
             RarityCore.LOGGER.error("Failed to create TacZ NBT config", e);
         }
 
         // TacZ 物品只写 NBT 匹配配置，不修改常规 ID → 稀有度映射
         // 不同步增量包，避免污染 ITEM_RARITY_MAP
+        if (!written) return;
 
-        // 立即加载 NBT 配置使新规则生效
-        org.yanbwe.raritycore.nbtmatching.NbtConfigLoader.loadAllConfigs();
+        // 立即加载 NBT 配置使新规则生效；重载会清空 NBT 缓存，再显式失效一次避免旧的 ID 缓存残留。
+        NbtConfigLoader.loadAllConfigs();
+        DualCacheManager.handleConfigReload();
+        // 专用服务器客户端只通过 NbtSyncPacket 获得规则，不发送增量 UPDATE（那会污染基础映射）。
+        NbtSyncManager.syncNbtRulesToAllPlayers();
     }
 
     /** 服务端 Normal 模式处理（供网络包和单人游戏共用） */
     public static void handleNormalEditServer(ResourceLocation itemId, Item item) {
+        applyNormalEditServer(itemId, item);
+    }
+
+    /**
+     * 先持久化手工稀有度，保存成功后才提交注册表与增量操作；
+     * 磁盘写入失败时内存层保持不变，避免与 FinalRarity.json 分叉。
+     */
+    private static boolean applyNormalEditServer(ResourceLocation itemId, Item item) {
+        boolean saved = RarityCoreCommands.saveRarityToConfigPublic(itemId.toString(), currentRarity);
+        if (!saved) {
+            RarityCore.LOGGER.error("Failed to persist rarity {} for {}, edit aborted", currentRarity, itemId);
+            return false;
+        }
         if (currentRarity == 0) {
             RarityRegistry.unregister(item, false);
             addEditChangeOperation(itemId, ChangeOperation.OperationType.DELETE, null);
@@ -290,31 +315,35 @@ public class EditModeManager {
             RarityRegistry.register(item, currentRarity, false);
             addEditChangeOperation(itemId, ChangeOperation.OperationType.UPDATE, currentRarity);
         }
-        RarityCoreCommands.saveRarityToConfigPublic(itemId.toString(), currentRarity);
         scheduleIncrementalSync();
+        return true;
     }
 
     private static boolean handleFullMatchEdit(ResourceLocation itemId, ItemStack itemStack, Item item, boolean isSingleplayer) {
         if (currentRarity == 0) return false; // FullMatch 模式不支持 rarity=0
 
+        boolean success = true;
         if (!isSingleplayer) {
             EditModeRequestPacket packet = new EditModeRequestPacket(itemId, currentRarity, false,
                 EditMode.FULLMATCH.ordinal(), autoReload, ignoreTags);
             EditModeRequestPacket.INSTANCE.sendToServer(packet);
         } else {
-            handleFullMatchEditServer(itemId, itemStack, item);
-            // FullMatch 模式触发 NBT 配置重载，使新规则立即生效
-            org.yanbwe.raritycore.nbtmatching.NbtConfigLoader.loadAllConfigs();
+            success = applyFullMatchEditServer(itemId, itemStack, item);
         }
-        return true;
+        return success;
     }
 
     /** 服务端 FullMatch 模式处理 */
     public static void handleFullMatchEditServer(ResourceLocation itemId, ItemStack itemStack, Item item) {
-        if (itemStack == null || !itemStack.hasTag()) return;
+        applyFullMatchEditServer(itemId, itemStack, item);
+    }
+
+    private static boolean applyFullMatchEditServer(ResourceLocation itemId, ItemStack itemStack, Item item) {
+        if (currentRarity <= 0) return false; // FullMatch 只写正稀有度规则
+        if (itemStack == null || !itemStack.hasTag()) return false;
 
         CompoundTag tag = itemStack.getTag();
-        if (tag == null) return;
+        if (tag == null) return false;
 
         // 解析忽略列表：分割后去除首尾空白和包裹引号
         Set<String> ignoredSet = new HashSet<>();
@@ -330,21 +359,26 @@ public class EditModeManager {
             }
         }
 
-        // 构建 NBT 匹配 JSON
-        createFullMatchConfig(itemId, tag, ignoredSet);
-        // 使用增量同步，避免每次编辑都发送全量稀有度映射
+        // 构建 NBT 匹配 JSON；写入失败时不改注册表、不广播
+        if (!createFullMatchConfig(itemId, tag, ignoredSet)) return false;
+
+        // 编辑模式一直把所选等级作为基础稀有度广播；服务端必须先真正提交，
+        // 因为集成主机与客户端共享注册表，IncrementalSyncPacket 在集成主机只确认基线，不会替它应用操作。
+        RarityRegistry.register(item, currentRarity, false);
         addEditChangeOperation(itemId, ChangeOperation.OperationType.UPDATE, currentRarity);
         scheduleIncrementalSync();
 
-        if (autoReload) {
-            org.yanbwe.raritycore.nbtmatching.NbtConfigLoader.loadAllConfigs();
-        }
+        // 新 NBT 规则立即重载并清空缓存；独立客户端通过 NbtSyncPacket 拿到完整规则快照。
+        NbtConfigLoader.loadAllConfigs();
+        DualCacheManager.handleConfigReload();
+        NbtSyncManager.syncNbtRulesToAllPlayers();
+        return true;
     }
 
     /**
      * 创建 FullMatch NBT 匹配配置文件
      */
-    private static void createFullMatchConfig(ResourceLocation itemId, CompoundTag tag, Set<String> ignoredSet) {
+    private static boolean createFullMatchConfig(ResourceLocation itemId, CompoundTag tag, Set<String> ignoredSet) {
         com.google.gson.JsonObject root = new com.google.gson.JsonObject();
         root.addProperty("item_id", itemId.toString());
         root.addProperty("rarity", currentRarity);
@@ -371,8 +405,10 @@ public class EditModeManager {
                 gson.toJson(root, writer);
             }
             RarityCore.LOGGER.info("Created FullMatch NBT config: {}", file);
+            return true;
         } catch (Exception e) {
             RarityCore.LOGGER.error("Failed to create FullMatch NBT config", e);
+            return false;
         }
     }
 

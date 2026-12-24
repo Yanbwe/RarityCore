@@ -25,6 +25,7 @@ public class RenderCacheManager {
      * 如果缓存未命中，会调用RarityRegistry.getRarity()计算稀有度并缓存
      */
     public static Integer getCachedRarity(ItemStack itemStack) {
+        long generation = DualCacheManager.currentGeneration();
         Integer cachedRarity = DualCacheManager.getCachedRarity(itemStack);
         if (cachedRarity != null) {
             return cachedRarity;
@@ -32,7 +33,7 @@ public class RenderCacheManager {
 
         Integer rarity = RarityRegistry.getRarity(itemStack);
         if (rarity != null) {
-            cacheItemStackRarity(itemStack, rarity);
+            DualCacheManager.cacheRarity(itemStack, rarity, generation);
         }
         return rarity;
     }
@@ -50,7 +51,7 @@ public class RenderCacheManager {
      */
     public static void cacheRarity(Item item, Integer rarity) {
         if (item == null || rarity == null) return;
-        DualCacheManager.cacheRarity(new ItemStack(item), rarity);
+        DualCacheManager.cacheRarity(new ItemStack(item), rarity, DualCacheManager.currentGeneration());
     }
 
     /**

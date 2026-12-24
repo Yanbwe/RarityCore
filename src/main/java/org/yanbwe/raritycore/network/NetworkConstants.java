@@ -7,13 +7,14 @@ package org.yanbwe.raritycore.network;
 public class NetworkConstants {
     
     // 协议版本号
-    // 1.2.0：NBT 规则同步包改为保留条件值原始类型（Number/Boolean），
-    //        旧版本因统一字符串化导致客户端数值型 equals 条件静默失效，故提升版本阻止新旧端混连
-    public static final String PROTOCOL_VERSION = "1.2.0";
+    // 1.3.0：全量/增量包携带服务端会话 epoch 与 long revision；全量携带权威 noRarityDefault，
+    //        新增 C2S 全量请求包。旧版客户端无法解码，必须提升版本阻止混连。
+    public static final String PROTOCOL_VERSION = "1.3.0";
     
     // 网络通道名称
     public static final String RARITY_SYNC_CHANNEL = "rarity_sync";
     public static final String INCREMENTAL_SYNC_CHANNEL = "incremental_sync";
+    public static final String FULL_SYNC_REQUEST_CHANNEL = "rarity_sync_request";
     public static final String NBT_SYNC_CHANNEL = "nbt_sync";
     public static final String EDIT_MODE_REQUEST_CHANNEL = "edit_mode_request";
 }

@@ -14,6 +14,7 @@ public class RarityCoreKubeJSPlugin extends KubeJSPlugin {
     @Override
     public void init() {
         RarityCore.LOGGER.info("RarityCore KubeJS plugin initialized");
+        RarityCoreKubeJSBridge.register();
     }
 
     @Override
@@ -24,5 +25,6 @@ public class RarityCoreKubeJSPlugin extends KubeJSPlugin {
     @Override
     public void registerBindings(BindingsEvent event) {
         event.add("RarityCore", RarityCoreWrapper.class);
+        event.add("raritycore", RarityCoreWrapper.class);
     }
 }

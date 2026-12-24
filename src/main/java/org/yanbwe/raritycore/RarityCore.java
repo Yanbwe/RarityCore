@@ -13,6 +13,7 @@ import org.yanbwe.raritycore.network.EditModeRequestPacket;
 import org.yanbwe.raritycore.network.IncrementalSyncPacket;
 import org.yanbwe.raritycore.network.NbtSyncPacket;
 import org.yanbwe.raritycore.network.RaritySyncPacket;
+import org.yanbwe.raritycore.network.RequestFullRaritySyncPacket;
 import org.yanbwe.raritycore.service.ServiceFactory;
 
 // 此处的值应与 META-INF/mods.toml 文件中的条目匹配
@@ -57,6 +58,7 @@ public class RarityCore {
         event.enqueueWork(IncrementalSyncPacket::initialize);
         event.enqueueWork(NbtSyncPacket::initialize);
         event.enqueueWork(EditModeRequestPacket::initialize);
+        event.enqueueWork(RequestFullRaritySyncPacket::initialize);
         
 
         

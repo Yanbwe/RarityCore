@@ -1,10 +1,14 @@
 package org.yanbwe.raritycore.calc;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.Item;
 import net.minecraftforge.registries.ForgeRegistries;
 import org.yanbwe.raritycore.RarityCore;
-import org.yanbwe.raritycore.network.SyncManager;
 import org.yanbwe.raritycore.registry.RarityRegistry;
 
 import java.io.IOException;
@@ -13,184 +17,123 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
-/**
- * 自动稀有度配置管理器
- * 管理 auto_rarity.json 配置文件
- */
+/** Loads and writes the automatic rarity layer without clearing valid previous data. */
 public class AutoRarityConfigManager {
-    
-    private static final com.google.gson.Gson GSON = new com.google.gson.GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path AUTO_CONFIG_DIR = Paths.get("config/raritycore/auto");
     private static final Path AUTO_RARITY_FILE = AUTO_CONFIG_DIR.resolve("auto_rarity.json");
-    
-    // 跟踪上次加载的 auto 配置物品 ID(用于 reload 时清理)
-    private static java.util.Set<ResourceLocation> lastLoadedAutoItems = new java.util.HashSet<>();
-    
+
+    public static Path getAutoConfigDirPath() { return AUTO_CONFIG_DIR; }
+    public static Path getAutoRarityFilePath() { return AUTO_RARITY_FILE; }
+
     /**
-     * 获取自动配置目录路径
+     * Parses a complete candidate map without touching the registry.
+     * Missing/empty means an intentional empty layer; read/parse failure returns null (retain old layer).
      */
-    public static Path getAutoConfigDirPath() {
-        return AUTO_CONFIG_DIR;
-    }
-    
-    /**
-     * 获取自动稀有度文件路径
-     */
-    public static Path getAutoRarityFilePath() {
-        return AUTO_RARITY_FILE;
-    }
-    
-    /**
-     * 加载 auto_rarity.json 到注册表
-     */
-    @SuppressWarnings("null")
-    public static void loadAutoRarityConfig() {
+    public static Map<ResourceLocation, Integer> parseAutoRarityConfig() {
         try {
-            // 1. 先清理上次加载的 auto 配置
-            clearAutoLoadedItems();
-            
-            // 2. 如果文件不存在,直接返回
-            if (!Files.exists(AUTO_RARITY_FILE)) {
-                RarityCore.LOGGER.debug("Auto rarity config file not found: {}", AUTO_RARITY_FILE);
-                return;
+            if (!Files.exists(AUTO_RARITY_FILE)) return Map.of();
+            String content = Files.readString(AUTO_RARITY_FILE, StandardCharsets.UTF_8);
+            if (content.trim().isEmpty()) return Map.of();
+            JsonElement parsed = JsonParser.parseString(content);
+            if (!parsed.isJsonObject()) {
+                RarityCore.LOGGER.error("Auto rarity config {} is not a JSON object; keeping previous auto layer", AUTO_RARITY_FILE);
+                return null;
             }
-            
-            String content = Files.readString(AUTO_RARITY_FILE);
-            if (content.trim().isEmpty()) {
-                RarityCore.LOGGER.debug("Auto rarity config file is empty: {}", AUTO_RARITY_FILE);
-                return;
-            }
-            
-            com.google.gson.JsonObject jsonObject = com.google.gson.JsonParser.parseString(content).getAsJsonObject();
-            int loadedCount = 0;
-            
-            for (String key : jsonObject.keySet()) {
+            JsonObject json = parsed.getAsJsonObject();
+            Map<ResourceLocation, Integer> next = new HashMap<>();
+            for (String key : json.keySet()) {
                 try {
-                    ResourceLocation itemId = ResourceLocation.parse(key);
-                    int rarity = jsonObject.get(key).getAsInt();
-                    
-                    net.minecraft.world.item.Item item = ForgeRegistries.ITEMS.getValue(itemId);
-                    if (item != null) {
-                        // 写入自动计算的稀有度映射(优先级低于 FinalRarity.json)
-                        org.yanbwe.raritycore.registry.RarityRegistry.putAutoRarity(itemId, rarity);
-                        lastLoadedAutoItems.add(itemId); // 记录已加载的物品
-                        loadedCount++;
-                    }
+                    JsonElement value = json.get(key);
+                    if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) continue;
+                    ResourceLocation itemId = ResourceLocation.tryParse(key);
+                    int rarity = value.getAsBigDecimal().intValueExact();
+                    if (itemId == null || rarity < 1) continue;
+                    Item item = ForgeRegistries.ITEMS.getValue(itemId);
+                    if (item == null || itemId.equals(ForgeRegistries.ITEMS.getDefaultKey())) continue;
+                    next.put(itemId, rarity);
                 } catch (Exception e) {
-                    RarityCore.LOGGER.debug("Failed to load auto rarity for item: {}", key, e);
+                    RarityCore.LOGGER.warn("Invalid auto rarity entry '{}'; skipped", key);
                 }
             }
-            
-            RarityCore.LOGGER.info("Loaded {} auto rarity configurations from {}", loadedCount, AUTO_RARITY_FILE);
-            
-            // 3. 清空批处理缓冲区(避免之前的操作影响)
-            SyncManager.clearChangeBuffer();
-            
-        } catch (IOException e) {
-            RarityCore.LOGGER.error("Failed to load auto rarity config", e);
+            RarityCore.LOGGER.info("Parsed {} auto rarity entries from {}", next.size(), AUTO_RARITY_FILE);
+            return next;
+        } catch (Exception e) {
+            RarityCore.LOGGER.error("Failed to parse auto rarity config; keeping previous auto layer", e);
+            return null;
         }
     }
-    
-    /**
-     * 清理上次加载的 auto 配置物品
-     */
-    private static void clearAutoLoadedItems() {
-        for (ResourceLocation itemId : lastLoadedAutoItems) {
-            // 从自动计算映射中移除
-            RarityRegistry.removeAutoRarity(itemId);
-        }
-        lastLoadedAutoItems.clear();
-        RarityCore.LOGGER.debug("Cleared {} auto-loaded items", lastLoadedAutoItems.size());
+
+    /** Standalone loader wrapper; the full reload pipeline commits manual + auto in one candidate transaction. */
+    public static boolean loadAutoRarityConfig() {
+        Map<ResourceLocation, Integer> next = parseAutoRarityConfig();
+        if (next == null) return false;
+        RarityRegistry.replaceAutoRarities(next);
+        return true;
     }
-    
-    /**
-     * 清理旧的 auto_*.json 文件
-     */
+
     public static void cleanupAutoNbtFiles() {
-        try {
-            // 清理 auto 目录下的 auto_*.json
-            if (Files.exists(AUTO_CONFIG_DIR)) {
-                Files.list(AUTO_CONFIG_DIR)
-                    .filter(p -> p.getFileName().toString().startsWith("auto_") && 
-                                !p.getFileName().toString().equals("auto_rarity.json"))
+        if (!Files.exists(AUTO_CONFIG_DIR)) return;
+        try (Stream<Path> stream = Files.list(AUTO_CONFIG_DIR)) {
+            stream.filter(p -> p.getFileName().toString().startsWith("auto_")
+                    && !p.getFileName().toString().equals("auto_rarity.json"))
                     .forEach(p -> {
-                        try {
-                            Files.delete(p);
-                        } catch (IOException e) {
-                            RarityCore.LOGGER.debug("Failed to delete old auto file: {}", p, e);
-                        }
+                        try { Files.delete(p); } catch (IOException e) { RarityCore.LOGGER.debug("Failed to delete old auto file {}", p, e); }
                     });
-            }
-                
         } catch (Exception e) {
             RarityCore.LOGGER.error("Failed to cleanup auto NBT files", e);
         }
     }
-    
-    /**
-     * 删除自动稀有度文件,并返回被删除的物品 ID 列表
-     * @return 被删除的物品 ID 列表
-     */
-    @SuppressWarnings("null")
-    public static java.util.List<ResourceLocation> deleteAutoRarityFile() {
-        java.util.List<ResourceLocation> removedIds = new java.util.ArrayList<>();
+
+    public static List<ResourceLocation> deleteAutoRarityFile() {
+        List<ResourceLocation> removedIds = new ArrayList<>();
         try {
-            if (Files.exists(AUTO_RARITY_FILE)) {
-                // 读取文件内容,获取所有物品 ID
-                String content = Files.readString(AUTO_RARITY_FILE);
-                if (!content.trim().isEmpty()) {
-                    com.google.gson.JsonObject jsonObject = com.google.gson.JsonParser.parseString(content).getAsJsonObject();
-                    for (String key : jsonObject.keySet()) {
-                        try {
-                            removedIds.add(ResourceLocation.parse(key));
-                        } catch (Exception e) {
-                            // 忽略无效的 ID
-                        }
+            if (!Files.exists(AUTO_RARITY_FILE)) return removedIds;
+            String content = Files.readString(AUTO_RARITY_FILE, StandardCharsets.UTF_8);
+            if (!content.trim().isEmpty()) {
+                JsonElement parsed = JsonParser.parseString(content);
+                if (parsed.isJsonObject()) {
+                    for (String key : parsed.getAsJsonObject().keySet()) {
+                        ResourceLocation id = ResourceLocation.tryParse(key);
+                        if (id != null) removedIds.add(id);
                     }
                 }
-                
-                Files.delete(AUTO_RARITY_FILE);
-                RarityCore.LOGGER.info("Deleted auto rarity file: {}", AUTO_RARITY_FILE);
             }
-        } catch (IOException e) {
+            Files.delete(AUTO_RARITY_FILE);
+            RarityCore.LOGGER.info("Deleted auto rarity file: {}", AUTO_RARITY_FILE);
+        } catch (Exception e) {
             RarityCore.LOGGER.error("Failed to delete auto rarity file", e);
         }
         return removedIds;
     }
-    
-    /**
-     * 写入 auto_rarity.json
-     */
-    public static void writeAutoRarityJson(Map<net.minecraft.world.item.Item, Integer> computedRarities) {
+
+    public static void writeAutoRarityJson(Map<Item, Integer> computedRarities) {
         try {
             Files.createDirectories(AUTO_CONFIG_DIR);
-            
-            if (computedRarities.isEmpty()) {
+            if (computedRarities == null || computedRarities.isEmpty()) {
                 RarityCore.LOGGER.warn("No items to write in auto_rarity.json!");
                 return;
             }
-            
             JsonObject jsonObject = new JsonObject();
             int writtenCount = 0;
-            
-            for (Map.Entry<net.minecraft.world.item.Item, Integer> entry : computedRarities.entrySet()) {
+            for (Map.Entry<Item, Integer> entry : computedRarities.entrySet()) {
+                if (entry.getValue() == null || entry.getValue() < 1) continue;
                 ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(entry.getKey());
                 if (itemId != null) {
                     jsonObject.addProperty(itemId.toString(), entry.getValue());
                     writtenCount++;
-                } else {
-                    RarityCore.LOGGER.debug("Skipping item with null ID: {}", entry.getKey());
                 }
             }
-            
             try (OutputStreamWriter writer = new OutputStreamWriter(Files.newOutputStream(AUTO_RARITY_FILE), StandardCharsets.UTF_8)) {
                 GSON.toJson(jsonObject, writer);
             }
-            
             RarityCore.LOGGER.info("Wrote auto rarity config: {} items to {}", writtenCount, AUTO_RARITY_FILE);
-            
         } catch (IOException e) {
             RarityCore.LOGGER.error("Failed to write auto rarity config", e);
         }

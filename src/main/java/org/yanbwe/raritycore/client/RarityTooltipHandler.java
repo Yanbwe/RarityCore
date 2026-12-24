@@ -56,7 +56,7 @@ public class RarityTooltipHandler {
         }
 
         if (rarity == null) {
-            rarity = RarityStyleConfigManager.getDefaultsNoRarityDefaultRarity();
+            rarity = RarityRegistry.getNoRarityDefault();
         }
 
         // 铁魔法联动已在客户端关闭时，把法术等级派生的稀有度替换为回退值（仅影响显示）。

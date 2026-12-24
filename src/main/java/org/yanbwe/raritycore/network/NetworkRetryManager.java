@@ -4,116 +4,323 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
-import net.minecraftforge.server.ServerLifecycleHooks;
 import org.yanbwe.raritycore.RarityCore;
 
-import java.util.concurrent.CompletableFuture;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 网络重试管理器
- * 提供可靠的网络包发送机制，包含错误处理和重试功能
+ * Session-aware reliable packet delivery.
+ *
+ * <p>Every send and retry executes on the owning server thread. Retries validate the session
+ * epoch, per-connection generation and the player's last-sent revision. An old snapshot is never
+ * replayed; when a player has no usable baseline (or a repair send fails) the current full
+ * snapshot is rebuilt instead.</p>
  */
-public class NetworkRetryManager {
-    
+public final class NetworkRetryManager {
     private static final int MAX_RETRY_ATTEMPTS = 3;
-    private static final long BASE_RETRY_DELAY_MS = 500;
-    private static final double EXPONENTIAL_BACKOFF_MULTIPLIER = 2.0;
-    
-    // 单线程调度器即可满足延迟重试需求，避免多线程资源浪费
+    private static final long BASE_RETRY_DELAY_MS = 500L;
+    private static final double EXPONENTIAL_BACKOFF_MULTIPLIER = 2.0D;
+    private static final Object SCHEDULER_LOCK = new Object();
     private static volatile ScheduledExecutorService retryScheduler;
 
-    /**
-     * 获取重试调度器。服务器停止时会关闭调度器，下一次进入世界时重新创建。
-     */
-    private static synchronized ScheduledExecutorService getRetryScheduler() {
-        if (retryScheduler == null || retryScheduler.isShutdown()) {
-            retryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "RarityCore-Network-Retry");
-                t.setDaemon(true);
-                return t;
-            });
-        }
-        return retryScheduler;
+    private NetworkRetryManager() {
     }
 
-    /**
-     * 关闭重试调度器，释放线程资源
-     * 在服务器停止时调用，确保 JVM 能干净退出
-     */
-    public static void shutdown() {
-        ScheduledExecutorService scheduler = retryScheduler;
-        if (scheduler == null || scheduler.isShutdown()) {
-            return;
+    private static ScheduledExecutorService getRetryScheduler() {
+        ScheduledExecutorService current = retryScheduler;
+        if (current != null && !current.isShutdown()) {
+            return current;
         }
-        scheduler.shutdown();
-        try {
-            if (!scheduler.awaitTermination(3, TimeUnit.SECONDS)) {
-                scheduler.shutdownNow();
+        synchronized (SCHEDULER_LOCK) {
+            current = retryScheduler;
+            if (current == null || current.isShutdown()) {
+                current = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread thread = new Thread(r, "RarityCore-Network-Retry");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                retryScheduler = current;
             }
-        } catch (InterruptedException e) {
-            scheduler.shutdownNow();
-            Thread.currentThread().interrupt();
+            return current;
         }
     }
-    
-    /**
-     * 调度延迟重试任务
-     * 捕获 RejectedExecutionException 防止调度器已关闭时静默失败
-     */
-    private static void scheduleRetry(Runnable task, long delayMs) {
+
+    /** Cancels pending timer tasks without blocking the server thread. */
+    public static void shutdown() {
+        synchronized (SCHEDULER_LOCK) {
+            ScheduledExecutorService scheduler = retryScheduler;
+            retryScheduler = null;
+            if (scheduler != null) {
+                scheduler.shutdownNow();
+            }
+        }
+    }
+
+    /** Invalidates delayed work for a connection by advancing/removing its generation. */
+    public static void cancelPlayer(UUID playerId) {
+        // Retry tasks capture the old generation; SyncManager's logout/login replacement makes
+        // every captured generation invalid before any packet is constructed.
+        if (playerId != null) {
+            RarityCore.LOGGER.debug("Cancelled pending rarity sync retries for player {}", playerId);
+        }
+    }
+
+    private static void scheduleServerRetry(Runnable serverTask, long delayMs) {
         try {
-            getRetryScheduler().schedule(task, delayMs, TimeUnit.MILLISECONDS);
+            getRetryScheduler().schedule(() -> SyncManager.runOnServer(serverTask), delayMs, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
             RarityCore.LOGGER.debug("Retry scheduler is shutting down, retry task rejected");
         }
     }
-    
-    /**
-     * 带重试机制的增量同步包发送
-     */
-    public static void sendIncrementalSyncWithRetry(IncrementalSyncPacket packet) {
-        CompletableFuture.runAsync(() -> {
-            sendPacketWithRetry(
-                IncrementalSyncPacket.INSTANCE,
-                packet,
-                MAX_RETRY_ATTEMPTS,
-                BASE_RETRY_DELAY_MS
-            );
-        });
+
+    private static long retryDelay(int attemptsMade) {
+        return (long) (BASE_RETRY_DELAY_MS * Math.pow(EXPONENTIAL_BACKOFF_MULTIPLIER, Math.max(0, attemptsMade - 1)));
     }
-    
-    /**
-     * 带重试机制的全量同步包发送
-     */
+
+    // ------------------------------------------------------------------
+    // Specialized rarity sync delivery (must be called on the server thread)
+    // ------------------------------------------------------------------
+
+    /** Broadcasts a full snapshot with per-player retries and fresh-snapshot fallback. */
     public static void sendFullSyncWithRetry(RaritySyncPacket packet) {
-        CompletableFuture.runAsync(() -> {
-            sendPacketWithRetry(
-                RaritySyncPacket.INSTANCE,
-                packet,
-                MAX_RETRY_ATTEMPTS,
-                BASE_RETRY_DELAY_MS
-            );
+        if (packet == null) {
+            return;
+        }
+        SyncManager.runOnServer(() -> {
+            MinecraftServer server = SyncManager.currentSessionServer();
+            if (server == null || !SyncManager.isCurrentSession(packet.getSessionEpoch())) {
+                return;
+            }
+            for (ServerPlayer player : new ArrayList<>(server.getPlayerList().getPlayers())) {
+                UUID id = player.getUUID();
+                long generation = SyncManager.ensurePlayerState(id);
+                attemptFull(id, generation, packet, 1);
+            }
         });
     }
-    
-    /**
-     * 发送数据包到单个玩家
-     *
-     * <p>历史缺陷：本方法曾用 {@code channel instanceof IncrementalSyncPacket} 之类的判断来
-     * 分派发送，但形参实为 {@code IncrementalSyncPacket.INSTANCE} / {@code RaritySyncPacket.INSTANCE}，
-     * 其声明类型是 {@link SimpleChannel}——与包类没有任何继承关系，两个 instanceof 恒为假，
-     * 于是本方法恒返回 false（发送从未发生）。而调用方忽略返回值、成功日志又只在 attempt>0 时
-     * 打印，因此失败完全静默：{@code /raritycore reload} 之后的全量同步从未真正下发给客户端。
-     * 现在直接用形参 channel 发送，不再做无意义的类型判断。</p>
-     *
-     * @param channel 已注册的网络通道（如 {@link IncrementalSyncPacket#INSTANCE}）
-     * @param packet  要发送的数据包
-     * @param player  目标玩家
-     */
+
+    /** Sends a full snapshot to one player (login or explicit target). */
+    public static void sendFullToPlayer(RaritySyncPacket packet, UUID playerId, boolean force) {
+        if (packet == null || playerId == null) {
+            return;
+        }
+        SyncManager.runOnServer(() -> {
+            if (SyncManager.currentSessionServer() == null
+                    || !SyncManager.isCurrentSession(packet.getSessionEpoch())) {
+                return;
+            }
+            long generation = SyncManager.ensurePlayerState(playerId);
+            attemptFull(playerId, generation, packet, 1);
+        });
+    }
+
+    /** Rebuilds the current authoritative full snapshot for one player. */
+    public static void sendCurrentFullToPlayer(UUID playerId, boolean force, boolean resetBaseline) {
+        if (playerId == null) {
+            return;
+        }
+        SyncManager.runOnServer(() -> {
+            if (SyncManager.currentSessionServer() == null) {
+                return;
+            }
+            long generation = SyncManager.ensurePlayerState(playerId);
+            if (!force && SyncManager.hasFullBaseline(playerId, generation)
+                    && !SyncManager.needsFull(playerId, generation)
+                    && SyncManager.getLastSentRevision(playerId, generation) >= SyncManager.getRevision()) {
+                return;
+            }
+            if (resetBaseline) {
+                SyncManager.resetFullBaseline(playerId, generation);
+            }
+            beginCurrentFullForPlayer(playerId, generation, 1);
+        });
+    }
+
+    /** Broadcasts an incremental batch to players with a usable baseline. */
+    public static void sendIncrementalSyncWithRetry(IncrementalSyncPacket packet) {
+        if (packet == null) {
+            return;
+        }
+        SyncManager.runOnServer(() -> {
+            MinecraftServer server = SyncManager.currentSessionServer();
+            if (server == null || !SyncManager.isCurrentSession(packet.getSessionEpoch())) {
+                return;
+            }
+            if (packet.getRevision() < SyncManager.getRevision()) {
+                // The batch was superseded before this attempt. Repair players that already
+                // need a full snapshot; players without that flag have a newer delivery.
+                for (ServerPlayer player : new ArrayList<>(server.getPlayerList().getPlayers())) {
+                    UUID id = player.getUUID();
+                    long generation = SyncManager.ensurePlayerState(id);
+                    if (SyncManager.needsFull(id, generation)) {
+                        beginCurrentFullForPlayer(id, generation, 1);
+                    }
+                }
+                return;
+            }
+            for (ServerPlayer player : new ArrayList<>(server.getPlayerList().getPlayers())) {
+                UUID id = player.getUUID();
+                long generation = SyncManager.ensurePlayerState(id);
+                if (SyncManager.needsFull(id, generation)) {
+                    beginCurrentFullForPlayer(id, generation, 1);
+                    continue;
+                }
+                if (!SyncManager.hasFullBaseline(id, generation)) {
+                    // Initial full delivery is in flight/retrying; never send a delta first.
+                    continue;
+                }
+                if (SyncManager.getLastSentRevision(id, generation) >= packet.getRevision()) {
+                    continue;
+                }
+                attemptIncremental(id, generation, packet, 1);
+            }
+        });
+    }
+
+    /** Generic compatibility send: bounded retries on the server thread with connection checks. */
+    public static <T> void sendToPlayerWithRetry(SimpleChannel channel, T packet, ServerPlayer player) {
+        if (channel == null || packet == null || player == null) {
+            return;
+        }
+        UUID id = player.getUUID();
+        SyncManager.runOnServer(() -> {
+            if (SyncManager.currentSessionServer() == null) {
+                return;
+            }
+            long generation = SyncManager.ensurePlayerState(id);
+            attemptGeneric(channel, packet, id, generation, 1);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Attempts (server thread only)
+    // ------------------------------------------------------------------
+
+    private static void beginCurrentFullForPlayer(UUID id, long generation, int attempt) {
+        if (SyncManager.currentSessionServer() == null || !SyncManager.isCurrentConnection(id, generation)) {
+            return;
+        }
+        attemptFull(id, generation, SyncManager.buildCurrentFullPacket(), attempt);
+    }
+
+    private static void attemptFull(UUID id, long generation, RaritySyncPacket packet, int attempt) {
+        MinecraftServer server = SyncManager.currentSessionServer();
+        if (server == null || !SyncManager.isCurrentConnection(id, generation)) {
+            return;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayer(id);
+        if (player == null) {
+            return;
+        }
+        if (!SyncManager.isCurrentSession(packet.getSessionEpoch())
+                || packet.getRevision() < SyncManager.getRevision()) {
+            // Never replay an older snapshot: rebuild from the current authoritative state.
+            RarityCore.LOGGER.debug("Replacing stale full snapshot for {} with current state", id);
+            beginCurrentFullForPlayer(id, generation, 1);
+            return;
+        }
+        if (sendPacketToPlayer(RaritySyncPacket.INSTANCE, packet, player)) {
+            SyncManager.recordPacketSent(id, generation, packet.getSessionEpoch(), packet.getRevision(), true);
+            if (attempt > 1) {
+                RarityCore.LOGGER.info("Full rarity snapshot delivered to {} after {} attempts",
+                        player.getName().getString(), attempt);
+            }
+            return;
+        }
+        SyncManager.markNeedsFull(id, generation, true);
+        if (attempt < MAX_RETRY_ATTEMPTS) {
+            long delay = retryDelay(attempt);
+            RarityCore.LOGGER.warn("Full rarity snapshot send to {} failed (attempt {}/{}), retrying in {}ms",
+                    player.getName().getString(), attempt, MAX_RETRY_ATTEMPTS, delay);
+            scheduleServerRetry(() -> attemptFull(id, generation, packet, attempt + 1), delay);
+        } else {
+            RarityCore.LOGGER.error("Failed to send full rarity snapshot to {} after {} attempts",
+                    player.getName().getString(), MAX_RETRY_ATTEMPTS);
+        }
+    }
+
+    private static void attemptIncremental(UUID id, long generation, IncrementalSyncPacket packet, int attempt) {
+        MinecraftServer server = SyncManager.currentSessionServer();
+        if (server == null || !SyncManager.isCurrentConnection(id, generation)) {
+            return;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayer(id);
+        if (player == null) {
+            return;
+        }
+        if (!SyncManager.isCurrentSession(packet.getSessionEpoch())) {
+            return;
+        }
+        if (SyncManager.needsFull(id, generation) || !SyncManager.hasFullBaseline(id, generation)) {
+            // A failed/missing baseline cannot be repaired by replaying this delta.
+            beginCurrentFullForPlayer(id, generation, 1);
+            return;
+        }
+        if (SyncManager.getLastSentRevision(id, generation) >= packet.getRevision()) {
+            return;
+        }
+        if (packet.getRevision() < SyncManager.getRevision()) {
+            // Superseded retry. With no repair flag the player has already received a newer
+            // delivery; replaying this old delta would be wrong.
+            RarityCore.LOGGER.debug("Dropping stale incremental retry for {} (packet rev {}, current rev {})",
+                    id, packet.getRevision(), SyncManager.getRevision());
+            return;
+        }
+        if (sendPacketToPlayer(IncrementalSyncPacket.INSTANCE, packet, player)) {
+            SyncManager.recordPacketSent(id, generation, packet.getSessionEpoch(), packet.getRevision(), false);
+            if (attempt > 1) {
+                RarityCore.LOGGER.info("Incremental rarity sync delivered to {} after {} attempts",
+                        player.getName().getString(), attempt);
+            }
+            return;
+        }
+        // Any failed delta marks this connection for a fresh full snapshot.
+        SyncManager.markNeedsFull(id, generation, true);
+        if (attempt < MAX_RETRY_ATTEMPTS) {
+            long delay = retryDelay(attempt);
+            RarityCore.LOGGER.warn("Incremental rarity sync to {} failed (attempt {}/{}), retrying in {}ms",
+                    player.getName().getString(), attempt, MAX_RETRY_ATTEMPTS, delay);
+            scheduleServerRetry(() -> attemptIncremental(id, generation, packet, attempt + 1), delay);
+        } else {
+            RarityCore.LOGGER.warn("Incremental rarity sync to {} failed after {} attempts; sending current full snapshot",
+                    player.getName().getString(), MAX_RETRY_ATTEMPTS);
+            beginCurrentFullForPlayer(id, generation, 1);
+        }
+    }
+
+    private static <T> void attemptGeneric(SimpleChannel channel, T packet, UUID id, long generation, int attempt) {
+        MinecraftServer server = SyncManager.currentSessionServer();
+        if (server == null || !SyncManager.isCurrentConnection(id, generation)) {
+            return;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayer(id);
+        if (player == null) {
+            return;
+        }
+        if (sendPacketToPlayer(channel, packet, player)) {
+            if (attempt > 1) {
+                RarityCore.LOGGER.info("Packet {} delivered to {} after {} attempts",
+                        packet.getClass().getSimpleName(), player.getName().getString(), attempt);
+            }
+            return;
+        }
+        if (attempt < MAX_RETRY_ATTEMPTS) {
+            long delay = retryDelay(attempt);
+            RarityCore.LOGGER.warn("Packet send to {} failed (attempt {}/{}), retrying in {}ms",
+                    player.getName().getString(), attempt, MAX_RETRY_ATTEMPTS, delay);
+            scheduleServerRetry(() -> attemptGeneric(channel, packet, id, generation, attempt + 1), delay);
+        } else {
+            RarityCore.LOGGER.error("Failed to send {} to {} after {} attempts",
+                    packet.getClass().getSimpleName(), player.getName().getString(), MAX_RETRY_ATTEMPTS);
+        }
+    }
+
     private static <T> boolean sendPacketToPlayer(SimpleChannel channel, T packet, ServerPlayer player) {
         if (channel == null || packet == null || player == null) {
             return false;
@@ -121,110 +328,10 @@ public class NetworkRetryManager {
         try {
             channel.send(PacketDistributor.PLAYER.with(() -> player), packet);
             return true;
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             RarityCore.LOGGER.warn("Failed to send {} to player {}", packet.getClass().getSimpleName(),
-                player.getName().getString(), e);
+                    player.getName().getString(), e);
             return false;
-        }
-    }
-    
-    /**
-     * 通用的带重试包发送方法（入口）
-     * 内部委托给 sendWithRetryAttempt，避免递归调用时重置重试计数器
-     */
-    private static <T> void sendPacketWithRetry(SimpleChannel channel, T packet, int maxRetries, long baseDelay) {
-        sendWithRetryAttempt(channel, packet, maxRetries, baseDelay, 0);
-    }
-    
-    /**
-     * 带重试计数的实际发送方法
-     *
-     * <p>判定成功的依据是 sendPacketToPlayer 的返回值，而不是"没有抛异常"——
-     * 历史缺陷正是忽略了返回值，导致一次都没发出去也照样记录成功日志。</p>
-     *
-     * @param attempt 当前尝试次数（0-based），递归调用时递增以避免无限重试
-     */
-    private static <T> void sendWithRetryAttempt(SimpleChannel channel, T packet, int maxRetries, long baseDelay, int attempt) {
-        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
-        if (server == null) {
-            // 服务端已停止，重试没有意义
-            return;
-        }
-
-        java.util.List<ServerPlayer> failed = new java.util.ArrayList<>();
-        java.util.List<ServerPlayer> players = server.getPlayerList().getPlayers();
-        for (ServerPlayer player : players) {
-            if (!sendPacketToPlayer(channel, packet, player)) {
-                failed.add(player);
-            }
-        }
-
-        if (failed.isEmpty()) {
-            // 全部成功（无在线玩家时也视为成功）
-            if (attempt > 0) {
-                RarityCore.LOGGER.info("Packet sent successfully after {} retry attempts", attempt);
-            }
-            return;
-        }
-
-        // 部分玩家失败：只对失败者重试，避免给已成功的玩家重复发包
-        if (attempt + 1 < maxRetries) {
-            long delay = (long) (baseDelay * Math.pow(EXPONENTIAL_BACKOFF_MULTIPLIER, attempt));
-            RarityCore.LOGGER.warn("Packet send failed for {}/{} player(s) (attempt {}/{}), retrying in {}ms",
-                failed.size(), players.size(), attempt + 1, maxRetries, delay);
-            scheduleRetry(() -> {
-                for (ServerPlayer player : failed) {
-                    sendToPlayerWithRetryAttempt(channel, packet, player, maxRetries, baseDelay, attempt + 1);
-                }
-            }, delay);
-        } else {
-            RarityCore.LOGGER.error("Failed to send {} to {} player(s) after {} attempts",
-                packet.getClass().getSimpleName(), failed.size(), maxRetries);
-        }
-    }
-    
-    /**
-     * 发送包到特定玩家（带重试）
-     */
-    public static <T> void sendToPlayerWithRetry(SimpleChannel channel, T packet, ServerPlayer player) {
-        CompletableFuture.runAsync(() -> {
-            sendToPlayerWithRetryInternal(channel, packet, player, MAX_RETRY_ATTEMPTS, BASE_RETRY_DELAY_MS);
-        });
-    }
-    
-    private static <T> void sendToPlayerWithRetryInternal(SimpleChannel channel, T packet, ServerPlayer player,
-                                                         int maxRetries, long baseDelay) {
-        sendToPlayerWithRetryAttempt(channel, packet, player, maxRetries, baseDelay, 0);
-    }
-    
-    /**
-     * 带重试计数的向单玩家发送方法
-     *
-     * <p>与 {@link #sendWithRetryAttempt} 同理：以 sendPacketToPlayer 的返回值判定成功，
-     * 失败时按指数退避重试，不再依赖"是否抛异常"。</p>
-     *
-     * @param attempt 当前尝试次数（0-based），递归调用时递增以避免无限重试
-     */
-    private static <T> void sendToPlayerWithRetryAttempt(SimpleChannel channel, T packet, ServerPlayer player,
-                                                        int maxRetries, long baseDelay, int attempt) {
-        if (sendPacketToPlayer(channel, packet, player)) {
-            if (attempt > 0) {
-                RarityCore.LOGGER.info("Packet sent to player {} successfully after {} retry attempts",
-                    player.getName().getString(), attempt);
-            }
-            return;
-        }
-
-        if (attempt + 1 < maxRetries) {
-            long delay = (long) (baseDelay * Math.pow(EXPONENTIAL_BACKOFF_MULTIPLIER, attempt));
-            RarityCore.LOGGER.warn("Packet sending to player {} failed (attempt {}/{}), retrying in {}ms",
-                player.getName().getString(), attempt + 1, maxRetries, delay);
-            scheduleRetry(() -> {
-                sendToPlayerWithRetryAttempt(channel, packet, player, maxRetries, baseDelay, attempt + 1);
-            }, delay);
-        } else {
-            RarityCore.LOGGER.error("Failed to send {} to player {} after {} attempts",
-                packet.getClass().getSimpleName(), player.getName().getString(), maxRetries);
         }
     }
 }

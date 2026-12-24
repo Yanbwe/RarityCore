@@ -16,7 +16,8 @@ public class RarityRegistryChangedEvent extends Event {
     private final Map<ResourceLocation, RarityChange> changes;
 
     public RarityRegistryChangedEvent(Map<ResourceLocation, RarityChange> changes) {
-        this.changes = changes;
+        this.changes = changes == null ? java.util.Map.of()
+                : java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(changes));
     }
 
     /** 本次全部变更条目（不可变） */

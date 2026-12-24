@@ -13,6 +13,10 @@ import org.yanbwe.raritycore.RarityCore;
 import org.yanbwe.raritycore.registry.RarityRegistry;
 
 import java.util.*;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 自动稀有度计算器
@@ -23,7 +27,10 @@ public class AutoRarityCalculator {
     private static final int ITEMS_PER_TICK = 20; // 每 tick 处理的物品个数
     
     // 计算状态
-    private static boolean isCalculating = false;
+    private static volatile boolean isCalculating = false;
+    private static final AtomicLong LIFECYCLE_GENERATION = new AtomicLong(0L);
+    private static final AtomicLong AUTO_RELOAD_GENERATION = new AtomicLong(0L);
+    private static final Object AUTO_RELOAD_LOCK = new Object();
     
     /**
      * 判断物品是否为 A 类物品(已有配置的稀有度)
@@ -31,7 +38,7 @@ public class AutoRarityCalculator {
      * @return 如果是 A 类返回 true
      */
     private static boolean isTypeA(ResourceLocation itemId) {
-        return RarityRegistry.ITEM_RARITY_MAP.containsKey(itemId);
+        return RarityRegistry.getItemRarityMap().containsKey(itemId);
     }
     
     /**
@@ -74,7 +81,7 @@ public class AutoRarityCalculator {
     private static long lastProgressUpdateTime = 0; // 上次进度更新时间(毫秒)
     
     // 自动重载调度器（存储引用以避免线程池泄漏，确保在任务完成后调用 shutdown 回收资源）
-    private static java.util.concurrent.ScheduledExecutorService autoReloadExecutor;
+    private static volatile ScheduledExecutorService autoReloadExecutor;
     
     /**
      * 计算任务单元(保留用于兼容性)
@@ -93,35 +100,67 @@ public class AutoRarityCalculator {
      * 开始自动计算(在世界启动后调用)
      */
     public static void startAutoCalculation() {
-        if (isCalculating) {
-            return;
-        }
-        
         MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
         if (server == null) {
             return;
         }
-        
+        long lifecycle = LIFECYCLE_GENERATION.get();
+        if (server.isSameThread()) {
+            startAutoCalculationOnServer(server);
+            return;
+        }
+        try {
+            server.execute(() -> {
+                if (lifecycle == LIFECYCLE_GENERATION.get()) {
+                    startAutoCalculationOnServer(server);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            RarityCore.LOGGER.debug("Auto rarity start rejected: server executor is stopping");
+        }
+    }
+
+    /** Must run on the owning server thread. */
+    private static void startAutoCalculationOnServer(MinecraftServer server) {
+        if (ServerLifecycleHooks.getCurrentServer() != server || isCalculating) {
+            return;
+        }
+        // A fresh calculation supersedes any pending auto-reload from the previous run.
+        AUTO_RELOAD_GENERATION.incrementAndGet();
+        ScheduledExecutorService previousReload;
+        synchronized (AUTO_RELOAD_LOCK) {
+            previousReload = autoReloadExecutor;
+            autoReloadExecutor = null;
+        }
+        if (previousReload != null) {
+            previousReload.shutdownNow();
+        }
         isCalculating = true;
+        clearCalculationState();
         currentRound = 1;
-        
-        // 初始化数据结构
+        try {
+            sendToAllPlayers(Component.translatable("rarity.core.auto_calculation_starting")
+                    .withStyle(net.minecraft.ChatFormatting.YELLOW));
+            buildIngredientRecipeMap(server.getRecipeManager());
+            initFirstRound();
+        } catch (RuntimeException e) {
+            isCalculating = false;
+            clearCalculationState();
+            RarityCore.LOGGER.error("Failed to start auto rarity calculation", e);
+        }
+    }
+
+    private static void clearCalculationState() {
+        currentRound = 0;
         pendingItemList = new ArrayDeque<>();
         allRoundResults = new HashMap<>();
         currentRoundResults = new HashMap<>();
         itemFirstRoundMap = new HashMap<>();
         maxRarityCache = new HashMap<>();
         ingredientToRecipesMap = new HashMap<>();
-        
-        // 发送世界消息
-        sendToAllPlayers(Component.translatable("rarity.core.auto_calculation_starting")
-            .withStyle(net.minecraft.ChatFormatting.YELLOW));
-        
-        // 预构建配料→配方映射
-        buildIngredientRecipeMap(server.getRecipeManager());
-        
-        // 第一轮:将所有 A 类物品加入 C 列表
-        initFirstRound();
+        totalItemsInRound = 0;
+        processedItemsInRound = 0;
+        lastProgressUpdateTime = 0;
     }
     
     /**
@@ -134,7 +173,7 @@ public class AutoRarityCalculator {
         }
         
         // 将所有已有配置的 A 类物品加入待处理列表
-        for (ResourceLocation itemId : RarityRegistry.ITEM_RARITY_MAP.keySet()) {
+        for (ResourceLocation itemId : RarityRegistry.getItemRarityMap().keySet()) {
             Item item = ForgeRegistries.ITEMS.getValue(itemId);
             if (item != null) {
                 pendingItemList.add(item);
@@ -244,6 +283,10 @@ public class AutoRarityCalculator {
      * Tick 更新(每 tick 调用)
      */
     public static void tick() {
+        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
+        if (server == null || !server.isSameThread()) {
+            return;
+        }
         if (!isCalculating || pendingItemList.isEmpty()) {
             return;
         }
@@ -359,7 +402,7 @@ public class AutoRarityCalculator {
                 ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(item);
                 Integer rarity = null;
                 if (itemId != null) {
-                    rarity = RarityRegistry.ITEM_RARITY_MAP.get(itemId);
+                    rarity = RarityRegistry.getItemRarityMap().get(itemId);
                 }
                 
                 // 如果注册表没有,再查之前轮次计算的稀有度(E1, E2...)
@@ -457,7 +500,7 @@ public class AutoRarityCalculator {
             ResourceLocation itemId = ForgeRegistries.ITEMS.getKey(item);
             Integer rarity = null;
             if (itemId != null) {
-                rarity = RarityRegistry.ITEM_RARITY_MAP.get(itemId);
+                rarity = RarityRegistry.getItemRarityMap().get(itemId);
             }
             
             // 如果注册表没有,再查之前轮次计算的稀有度(E1, E2...)
@@ -753,115 +796,155 @@ public class AutoRarityCalculator {
     }
     
     /**
-     * 安排自动重载(10 秒后执行两次重载)
-     * 使用实例引用管理 ScheduledExecutorService 生命周期，避免每次调用创建新线程池而不回收
+     * Schedules two server-thread reloads (10s, then 1s later) without blocking or sleeping.
+     * The timer only posts tasks; lifecycle/reload tokens invalidate work after stop or reschedule.
      */
     private static void scheduleAutoReload() {
         MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
-        if (server == null) {
+        if (server == null || !server.isSameThread()) {
             return;
         }
-        
-        // 关闭之前可能泄漏的 executor（如果存在且未关闭）
-        if (autoReloadExecutor != null && !autoReloadExecutor.isShutdown()) {
-            autoReloadExecutor.shutdown();
+        long lifecycle = LIFECYCLE_GENERATION.get();
+        long reloadGeneration = AUTO_RELOAD_GENERATION.incrementAndGet();
+        ScheduledExecutorService executor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, "RarityCore-AutoReload");
+            thread.setDaemon(true);
+            return thread;
+        });
+        ScheduledExecutorService previous;
+        synchronized (AUTO_RELOAD_LOCK) {
+            previous = autoReloadExecutor;
+            autoReloadExecutor = executor;
         }
-        
-        // 创建新的 ScheduledExecutorService 并存储引用以实现后续关闭
-        java.util.concurrent.ScheduledExecutorService executor =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "RarityCore-AutoReload");
-                t.setDaemon(true);
-                return t;
-            });
-        autoReloadExecutor = executor;
-
-        executor.schedule(() -> {
-            try {
-                // 通过 server.execute 回到主线程执行重载
-                server.execute(() -> {
-                    try {
-                        org.yanbwe.raritycore.service.ConfigReloadService.reloadFromCommand(null);
-                        RarityCore.LOGGER.info("First auto reload completed");
-                        
-                        // 1 秒延迟后执行第二次重载
-                        try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
-                        
-                        server.execute(() -> {
-                            try {
-                                org.yanbwe.raritycore.service.ConfigReloadService.reloadFromCommand(null);
-                                RarityCore.LOGGER.info("Second auto reload completed");
-                                
-                                sendToAllPlayers(Component.translatable("rarity.core.auto_reload_complete_message")
-                                    .withStyle(ChatFormatting.YELLOW).withStyle(ChatFormatting.BOLD));
-                            } catch (Exception e) {
-                                RarityCore.LOGGER.error("Error during second auto reload", e);
-                            }
-                        });
-                    } catch (Exception e) {
-                        RarityCore.LOGGER.error("Error during first auto reload", e);
-                    }
-                });
-            } finally {
-                // 延迟任务已触发，关闭 executor 释放线程资源（防止线程池泄漏）
-                executor.shutdown();
-            }
-        }, 10, java.util.concurrent.TimeUnit.SECONDS);
+        if (previous != null) {
+            previous.shutdownNow();
+        }
+        scheduleReloadPhase(server, lifecycle, reloadGeneration, 1, executor, 10_000L);
     }
-    
 
-    
-    /**
-     * 是否正在计算
-     */
+    private static void scheduleReloadPhase(MinecraftServer server, long lifecycle, long reloadGeneration,
+                                            int phase, ScheduledExecutorService executor, long delayMs) {
+        try {
+            executor.schedule(() -> postReloadPhase(server, lifecycle, reloadGeneration, phase, executor),
+                    delayMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            RarityCore.LOGGER.debug("Auto reload scheduler is stopping, phase {} rejected", phase);
+            shutdownAutoReload(executor);
+        }
+    }
+
+    private static void postReloadPhase(MinecraftServer server, long lifecycle, long reloadGeneration,
+                                        int phase, ScheduledExecutorService executor) {
+        if (lifecycle != LIFECYCLE_GENERATION.get() || reloadGeneration != AUTO_RELOAD_GENERATION.get()) {
+            return;
+        }
+        try {
+            server.execute(() -> runReloadPhase(server, lifecycle, reloadGeneration, phase, executor));
+        } catch (RejectedExecutionException e) {
+            RarityCore.LOGGER.debug("Server executor rejected auto reload phase {}", phase);
+            shutdownAutoReload(executor);
+        }
+    }
+
+    private static void runReloadPhase(MinecraftServer server, long lifecycle, long reloadGeneration,
+                                       int phase, ScheduledExecutorService executor) {
+        if (lifecycle != LIFECYCLE_GENERATION.get() || reloadGeneration != AUTO_RELOAD_GENERATION.get()
+                || ServerLifecycleHooks.getCurrentServer() != server) {
+            return;
+        }
+        if (phase == 1) {
+            try {
+                org.yanbwe.raritycore.service.ConfigReloadService.reloadFromCommand(null);
+                RarityCore.LOGGER.info("First auto reload completed");
+                scheduleReloadPhase(server, lifecycle, reloadGeneration, 2, executor, 1_000L);
+            } catch (Exception e) {
+                RarityCore.LOGGER.error("Error during first auto reload", e);
+                shutdownAutoReload(executor);
+            }
+            return;
+        }
+        try {
+            org.yanbwe.raritycore.service.ConfigReloadService.reloadFromCommand(null);
+            RarityCore.LOGGER.info("Second auto reload completed");
+            sendToAllPlayers(Component.translatable("rarity.core.auto_reload_complete_message")
+                    .withStyle(ChatFormatting.YELLOW).withStyle(ChatFormatting.BOLD));
+        } catch (Exception e) {
+            RarityCore.LOGGER.error("Error during second auto reload", e);
+        } finally {
+            shutdownAutoReload(executor);
+        }
+    }
+
+    private static void shutdownAutoReload(ScheduledExecutorService executor) {
+        synchronized (AUTO_RELOAD_LOCK) {
+            if (autoReloadExecutor == executor) {
+                autoReloadExecutor = null;
+            }
+        }
+        if (executor != null) {
+            executor.shutdown();
+        }
+    }
+
+    /** 是否正在计算 */
     public static boolean isCalculating() {
         return isCalculating;
     }
 
     /**
-     * 服务器停止时重置自动计算状态，避免上一次会话的计算进度和延迟重载任务延续到下一次进入世界
+     * Server stop: invalidate queued tasks/timers, stop calculation and drop all session state.
      */
     public static void resetForServerStop() {
+        LIFECYCLE_GENERATION.incrementAndGet();
+        AUTO_RELOAD_GENERATION.incrementAndGet();
         isCalculating = false;
-        currentRound = 0;
-        pendingItemList = new ArrayDeque<>();
-        allRoundResults = new HashMap<>();
-        currentRoundResults = new HashMap<>();
-        itemFirstRoundMap = new HashMap<>();
-        maxRarityCache = new HashMap<>();
-        ingredientToRecipesMap = new HashMap<>();
-        totalItemsInRound = 0;
-        processedItemsInRound = 0;
-        lastProgressUpdateTime = 0;
-
-        java.util.concurrent.ScheduledExecutorService executor = autoReloadExecutor;
-        autoReloadExecutor = null;
+        clearCalculationState();
+        ScheduledExecutorService executor;
+        synchronized (AUTO_RELOAD_LOCK) {
+            executor = autoReloadExecutor;
+            autoReloadExecutor = null;
+        }
         if (executor != null) {
             executor.shutdownNow();
         }
     }
-    
+
     /**
-     * 强制重新计算(删除旧文件并重新开始)
+     * 强制重新计算(删除旧文件并重新开始)。文件操作与启动都串行在服务端线程。
      */
     public static void forceRecalculate() {
-        if (isCalculating) {
+        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
+        if (server == null) {
             return;
         }
-        
-        // 删除旧文件
-        AutoRarityConfigManager.deleteAutoRarityFile();
-        AutoRarityConfigManager.cleanupAutoNbtFiles();
-        
-        // 清空所有缓存和数据结构
-        pendingItemList = new ArrayDeque<>();
-        allRoundResults = new HashMap<>();
-        currentRoundResults = new HashMap<>();
-        itemFirstRoundMap = new HashMap<>();
-        maxRarityCache = new HashMap<>();
-        ingredientToRecipesMap = new HashMap<>();
-        
-        // 开始计算
-        startAutoCalculation();
+        long lifecycle = LIFECYCLE_GENERATION.get();
+        if (server.isSameThread()) {
+            forceRecalculateOnServer(server);
+            return;
+        }
+        try {
+            server.execute(() -> {
+                if (lifecycle == LIFECYCLE_GENERATION.get()) {
+                    forceRecalculateOnServer(server);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            RarityCore.LOGGER.debug("Force auto recalculation rejected: server executor is stopping");
+        }
+    }
+
+    private static void forceRecalculateOnServer(MinecraftServer server) {
+        if (ServerLifecycleHooks.getCurrentServer() != server || isCalculating) {
+            return;
+        }
+        try {
+            AutoRarityConfigManager.deleteAutoRarityFile();
+            AutoRarityConfigManager.cleanupAutoNbtFiles();
+        } catch (RuntimeException e) {
+            RarityCore.LOGGER.error("Failed to delete old auto rarity files; recalculation aborted", e);
+            return;
+        }
+        clearCalculationState();
+        startAutoCalculationOnServer(server);
     }
 }

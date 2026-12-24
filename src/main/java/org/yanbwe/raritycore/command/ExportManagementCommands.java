@@ -46,7 +46,7 @@ public class ExportManagementCommands {
                     )
                 )
                 .then(Commands.literal("rarity")
-                    .then(Commands.argument("level", IntegerArgumentType.integer(1, 7))
+                    .then(Commands.argument("level", IntegerArgumentType.integer(1))
                         .executes(context -> exportRarityByLevel(context.getSource(),
                             IntegerArgumentType.getInteger(context, "level")))
                     )

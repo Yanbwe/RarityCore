@@ -14,13 +14,24 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 稀有度视觉表现配置管理器（V14）
  * 集中管理 RarityStyle.json 中的全部视觉表现配置，支持字段级继承
+ *
+ * <p>线程模型：全部配置数据存放在不可变的 {@link StyleState} 中，由单个 volatile 字段发布。
+ * 渲染线程每次读取都会先取一次快照引用，因此重载期间不会看到一半新、一半旧的字段。
+ * 合并后的边框/提示缓存挂在快照自身，随快照整体替换；不存在跨代共享的可变缓存。
+ * 所有 setter 都在写时复制出的草稿上修改，只有成功写入磁盘后才发布新快照。</p>
  */
 public class RarityStyleConfigManager {
 
@@ -42,22 +53,17 @@ public class RarityStyleConfigManager {
         "enableTooltipInsert"
     };
 
-    // 全局主开关（对应旧 client.json 总开关）
-    private static boolean enableBorder = true;
-    private static boolean enableTooltip = true;
-    private static boolean tooltipColorEnabled = true;
+    /** 串行化所有写入、加载与快照发布；读路径不加锁，只读 volatile 快照。 */
+    private static final Object STYLE_LOCK = new Object();
 
-    // 默认值根（defaults）
-    private static DefaultsConfig defaults = new DefaultsConfig();
+    private static final AtomicLong GENERATION = new AtomicLong();
 
-    // 各稀有度覆盖配置（缺失字段向低等级继承）
-    private static final Map<Integer, LevelOverride> RARITIES = new ConcurrentHashMap<>();
+    private static volatile StyleState state = new StyleState(GENERATION.incrementAndGet(), new StyleData());
 
-    static {
-        for (int i = 1; i <= RarityConstants.MAX_RARITY; i++) {
-            RARITIES.put(i, new LevelOverride());
-        }
-    }
+    // ── 批量写入状态（仅由持有 STYLE_LOCK 的线程读写） ──
+    private static int batchDepth = 0;
+    private static StyleData batchWorking = null;
+    private static final Set<BatchChange> batchTouched = new HashSet<>();
 
     /**
      * 边框配置
@@ -147,6 +153,134 @@ public class RarityStyleConfigManager {
         public Boolean itemNameColor;
     }
 
+    /** 内部可变配置数据；只允许在尚未发布的新副本上修改。 */
+    private static final class StyleData {
+        boolean enableBorder = true;
+        boolean enableTooltip = true;
+        boolean tooltipColorEnabled = true;
+        DefaultsConfig defaults = new DefaultsConfig();
+        Map<Integer, LevelOverride> rarities = new HashMap<>();
+
+        StyleData() {
+            for (int i = 1; i <= RarityConstants.MAX_RARITY; i++) {
+                rarities.put(i, new LevelOverride());
+            }
+        }
+    }
+
+    /** 一次发布的完整不可变视图；合并缓存归属于该快照。 */
+    private static final class StyleState {
+        final long generation;
+        final StyleData data;
+        final Map<Integer, BorderConfig> borderCache = new ConcurrentHashMap<>();
+        final Map<Integer, TooltipConfig> tooltipCache = new ConcurrentHashMap<>();
+
+        StyleState(long generation, StyleData data) {
+            this.generation = generation;
+            this.data = data;
+        }
+    }
+
+    @FunctionalInterface
+    private interface StyleMutation {
+        void apply(StyleData data);
+    }
+
+    // ───────────────────────── 深拷贝（写时复制 / 对外返回防御副本） ─────────────────────────
+
+    private static BorderConfig copyBorder(BorderConfig s) {
+        if (s == null) return null;
+        BorderConfig c = new BorderConfig();
+        c.useTexture = s.useTexture;
+        c.defaultTexture = s.defaultTexture;
+        c.style = s.style;
+        c.show = s.show;
+        c.fallback = s.fallback;
+        c.useTextureSpecified = s.useTextureSpecified;
+        c.defaultTextureSpecified = s.defaultTextureSpecified;
+        c.styleSpecified = s.styleSpecified;
+        c.showSpecified = s.showSpecified;
+        c.fallbackSpecified = s.fallbackSpecified;
+        return c;
+    }
+
+    private static LevelSegmentConfig copyLevelSegment(LevelSegmentConfig s) {
+        LevelSegmentConfig c = new LevelSegmentConfig();
+        if (s == null) return c;
+        c.colored = s.colored;
+        c.translationKey = s.translationKey;
+        c.fallback = s.fallback;
+        c.coloredSpecified = s.coloredSpecified;
+        c.translationKeySpecified = s.translationKeySpecified;
+        c.fallbackSpecified = s.fallbackSpecified;
+        return c;
+    }
+
+    private static StarSegmentConfig copyStar(StarSegmentConfig s) {
+        StarSegmentConfig c = new StarSegmentConfig();
+        if (s == null) return c;
+        c.colored = s.colored;
+        c.mode = s.mode;
+        c.repeatChar = s.repeatChar;
+        c.custom = s.custom;
+        c.coloredSpecified = s.coloredSpecified;
+        c.modeSpecified = s.modeSpecified;
+        c.repeatCharSpecified = s.repeatCharSpecified;
+        c.customSpecified = s.customSpecified;
+        return c;
+    }
+
+    /** 深拷贝（含 *Specified 标记） */
+    private static TooltipConfig deepCopyTooltip(TooltipConfig s) {
+        if (s == null) return null;
+        TooltipConfig c = new TooltipConfig();
+        c.show = s.show;
+        c.content = s.content;
+        c.colored = s.colored;
+        c.showSpecified = s.showSpecified;
+        c.contentSpecified = s.contentSpecified;
+        c.coloredSpecified = s.coloredSpecified;
+        c.level = copyLevelSegment(s.level);
+        c.star = copyStar(s.star);
+        return c;
+    }
+
+    private static DefaultsConfig copyDefaults(DefaultsConfig s) {
+        DefaultsConfig c = new DefaultsConfig();
+        c.color = s.color;
+        c.border = copyBorder(s.border);
+        c.tooltip = deepCopyTooltip(s.tooltip);
+        c.itemNameColor = s.itemNameColor;
+        c.noRarity.skip = s.noRarity.skip;
+        c.noRarity.defaultRarity = s.noRarity.defaultRarity;
+        return c;
+    }
+
+    private static LevelOverride copyOverride(LevelOverride s) {
+        LevelOverride c = new LevelOverride();
+        c.color = s.color;
+        c.colorSpecified = s.colorSpecified;
+        c.border = copyBorder(s.border);
+        c.tooltip = deepCopyTooltip(s.tooltip);
+        c.itemNameColor = s.itemNameColor;
+        return c;
+    }
+
+    private static StyleData copyData(StyleData s) {
+        StyleData c = new StyleData();
+        c.enableBorder = s.enableBorder;
+        c.enableTooltip = s.enableTooltip;
+        c.tooltipColorEnabled = s.tooltipColorEnabled;
+        c.defaults = copyDefaults(s.defaults);
+        c.rarities.clear();
+        for (Map.Entry<Integer, LevelOverride> e : s.rarities.entrySet()) {
+            if (e.getValue() != null) {
+                c.rarities.put(e.getKey(), copyOverride(e.getValue()));
+            }
+        }
+        return c;
+    }
+
     // ───────────────────────── 初始化与加载 ─────────────────────────
 
     public static void initialize() {
@@ -164,27 +298,27 @@ public class RarityStyleConfigManager {
     }
 
     public static void loadConfig() {
-        try {
-            if (!Files.exists(CONFIG_FILE)) {
-                generateDefaultConfigFile();
+        synchronized (STYLE_LOCK) {
+            try {
+                if (!Files.exists(CONFIG_FILE)) {
+                    generateDefaultConfigFile();
+                }
+                loadFromFile();
+            } catch (Exception e) {
+                RarityCore.LOGGER.error("Error loading RarityStyle config, using defaults", e);
+                resetToDefaults();
             }
-            loadFromFile();
-        } catch (Exception e) {
-            RarityCore.LOGGER.error("Error loading RarityStyle config, using defaults", e);
-            resetToDefaults();
         }
     }
 
     private static void resetToDefaults() {
-        defaults = new DefaultsConfig();
-        RARITIES.clear();
-        for (int i = 1; i <= RarityConstants.MAX_RARITY; i++) {
-            RARITIES.put(i, new LevelOverride());
-        }
-        injectColors();
+        StyleData d = new StyleData();
+        injectColors(d);
+        state = new StyleState(GENERATION.incrementAndGet(), d);
     }
 
-    private static void loadFromFile() {
+    private static void loadFromFile() throws Exception {
+        StyleData d = new StyleData();
         try (BufferedReader reader = Files.newBufferedReader(CONFIG_FILE)) {
             JsonObject json = GSON.fromJson(reader, JsonObject.class);
             if (json == null) {
@@ -194,17 +328,17 @@ public class RarityStyleConfigManager {
             }
 
             // 全局主开关
-            if (json.has("enableBorder")) enableBorder = json.get("enableBorder").getAsBoolean();
-            if (json.has("enableTooltip")) enableTooltip = json.get("enableTooltip").getAsBoolean();
-            if (json.has("tooltipColorEnabled")) tooltipColorEnabled = json.get("tooltipColorEnabled").getAsBoolean();
+            if (json.has("enableBorder")) d.enableBorder = json.get("enableBorder").getAsBoolean();
+            if (json.has("enableTooltip")) d.enableTooltip = json.get("enableTooltip").getAsBoolean();
+            if (json.has("tooltipColorEnabled")) d.tooltipColorEnabled = json.get("tooltipColorEnabled").getAsBoolean();
 
             // defaults
-            defaults = json.has("defaults") ? parseDefaults(json.getAsJsonObject("defaults")) : new DefaultsConfig();
+            d.defaults = json.has("defaults") ? parseDefaults(json.getAsJsonObject("defaults")) : new DefaultsConfig();
 
             // rarities
-            RARITIES.clear();
+            d.rarities.clear();
             for (int i = 1; i <= RarityConstants.MAX_RARITY; i++) {
-                RARITIES.put(i, new LevelOverride());
+                d.rarities.put(i, new LevelOverride());
             }
             if (json.has("rarities")) {
                 JsonObject rarities = json.getAsJsonObject("rarities");
@@ -212,19 +346,19 @@ public class RarityStyleConfigManager {
                     try {
                         int level = Integer.parseInt(key);
                         if (level < 1) continue;
-                        RARITIES.put(level, parseLevelOverride(rarities.getAsJsonObject(key)));
+                        d.rarities.put(level, parseLevelOverride(rarities.getAsJsonObject(key)));
                     } catch (NumberFormatException e) {
                         RarityCore.LOGGER.warn("Invalid rarity key in RarityStyle: {}", key);
                     }
                 }
             }
-
-            injectColors();
-            RarityCore.LOGGER.info("RarityStyle config loaded: enableBorder={}, enableTooltip={}, tooltipColorEnabled={}",
-                enableBorder, enableTooltip, tooltipColorEnabled);
-        } catch (Exception e) {
-            RarityCore.LOGGER.error("Error parsing RarityStyle config file", e);
         }
+
+        // 只有完整解析成功后才一次性发布，避免读取线程看到半成品
+        injectColors(d);
+        state = new StyleState(GENERATION.incrementAndGet(), d);
+        RarityCore.LOGGER.info("RarityStyle config loaded: enableBorder={}, enableTooltip={}, tooltipColorEnabled={}",
+            d.enableBorder, d.enableTooltip, d.tooltipColorEnabled);
     }
 
     private static DefaultsConfig parseDefaults(JsonObject obj) {
@@ -260,13 +394,9 @@ public class RarityStyleConfigManager {
         TooltipConfig t = new TooltipConfig();
         t.show = base.show;
         t.content = base.content;
-        t.level.colored = base.level.colored;
-        t.level.translationKey = base.level.translationKey;
-        t.level.fallback = base.level.fallback;
-        t.star.colored = base.star.colored;
-        t.star.mode = base.star.mode;
-        t.star.repeatChar = base.star.repeatChar;
-        t.star.custom = base.star.custom;
+        t.colored = base.colored;
+        t.level = copyLevelSegment(base.level);
+        t.star = copyStar(base.star);
         if (obj.has("show")) { t.show = obj.get("show").getAsBoolean(); t.showSpecified = true; }
         if (obj.has("content")) { t.content = obj.get("content").getAsString(); t.contentSpecified = true; }
         if (obj.has("colored")) { t.colored = obj.get("colored").getAsBoolean(); t.coloredSpecified = true; }
@@ -299,13 +429,17 @@ public class RarityStyleConfigManager {
         return o;
     }
 
-    // ───────────────────────── 继承解析 ─────────────────────────
+    // ───────────────────────── 继承解析（仅读快照） ─────────────────────────
 
     /**
      * 获取某稀有度最终生效的颜色（含继承与内置兜底）
      */
     public static int getColor(int rarity) {
-        Integer explicit = findExplicitColor(rarity);
+        return getColor(state.data, rarity);
+    }
+
+    private static int getColor(StyleData data, int rarity) {
+        Integer explicit = findExplicitColor(data, rarity);
         if (explicit != null) {
             if (explicit == -1) return RarityColorUtil.getRarityRgbColor(rarity);
             return explicit;
@@ -317,30 +451,45 @@ public class RarityStyleConfigManager {
      * 向上查找首个显式指定的颜色
      * @return 指定色返回 0xRRGGBB；inherit 返回 -1；全无返回 null
      */
-    private static Integer findExplicitColor(int rarity) {
+    private static Integer findExplicitColor(StyleData data, int rarity) {
         for (int l = rarity; l >= 1; l--) {
-            LevelOverride o = RARITIES.get(l);
+            LevelOverride o = data.rarities.get(l);
             if (o != null && o.colorSpecified) {
                 if ("inherit".equalsIgnoreCase(o.color)) return -1;
                 return RarityColorUtil.parseRgbColor(o.color);
             }
         }
-        if (defaults.color != null) {
-            if ("inherit".equalsIgnoreCase(defaults.color)) return -1;
-            if (!defaults.color.isEmpty()) return RarityColorUtil.parseRgbColor(defaults.color);
+        if (data.defaults.color != null) {
+            if ("inherit".equalsIgnoreCase(data.defaults.color)) return -1;
+            if (!data.defaults.color.isEmpty()) return RarityColorUtil.parseRgbColor(data.defaults.color);
         }
         return null;
     }
 
+    /**
+     * 获取某稀有度最终生效的边框配置（含逐级继承）；返回防御副本，调用方可自由修改
+     */
     public static BorderConfig getBorder(int rarity) {
+        StyleState s = state;
+        return copyBorder(cachedBorder(s, rarity));
+    }
+
+    /** 内部只读视图：缓存对象属于快照，绝不可返回给外部或修改。 */
+    private static BorderConfig cachedBorder(StyleState s, int rarity) {
+        return s.borderCache.computeIfAbsent(rarity, r -> computeBorder(s.data, r));
+    }
+
+    private static BorderConfig computeBorder(StyleData data, int rarity) {
         BorderConfig acc = new BorderConfig();
-        acc.useTexture = defaults.border.useTexture;
-        acc.defaultTexture = defaults.border.defaultTexture;
-        acc.style = defaults.border.style;
-        acc.show = defaults.border.show;
-        acc.fallback = defaults.border.fallback;
-        for (int l = 1; l <= rarity; l++) {
-            LevelOverride o = RARITIES.get(l);
+        BorderConfig db = data.defaults.border;
+        acc.useTexture = db.useTexture;
+        acc.defaultTexture = db.defaultTexture;
+        acc.style = db.style;
+        acc.show = db.show;
+        acc.fallback = db.fallback;
+        for (Map.Entry<Integer, LevelOverride> e : new TreeMap<>(data.rarities).entrySet()) {
+            if (e.getKey() > rarity) break;
+            LevelOverride o = e.getValue();
             if (o != null && o.border != null) {
                 if (o.border.useTextureSpecified) {
                     acc.useTexture = o.border.useTexture;
@@ -367,35 +516,57 @@ public class RarityStyleConfigManager {
         return acc;
     }
 
+    /**
+     * 获取某稀有度最终生效的工具提示配置（含逐级继承）；返回防御副本
+     */
     public static TooltipConfig getTooltip(int rarity) {
+        StyleState s = state;
+        return deepCopyTooltip(cachedTooltip(s, rarity));
+    }
+
+    private static TooltipConfig cachedTooltip(StyleState s, int rarity) {
+        return s.tooltipCache.computeIfAbsent(rarity, r -> computeTooltip(s.data, r));
+    }
+
+    private static TooltipConfig computeTooltip(StyleData data, int rarity) {
         TooltipConfig acc = new TooltipConfig();
-        copyTooltip(defaults.tooltip, acc);
-        for (int l = 1; l <= rarity; l++) {
-            LevelOverride o = RARITIES.get(l);
+        copyTooltip(data.defaults.tooltip, acc);
+        for (Map.Entry<Integer, LevelOverride> e : new TreeMap<>(data.rarities).entrySet()) {
+            if (e.getKey() > rarity) break;
+            LevelOverride o = e.getValue();
             if (o != null && o.tooltip != null) mergeTooltip(o.tooltip, acc);
         }
         return acc;
     }
 
     public static boolean isItemNameColorEnabled(int rarity) {
-        boolean acc = defaults.itemNameColor;
-        for (int l = 1; l <= rarity; l++) {
-            LevelOverride o = RARITIES.get(l);
-            if (o != null && o.itemNameColor != null) acc = o.itemNameColor;
+        StyleData data = state.data;
+        boolean acc = data.defaults.itemNameColor;
+        // 找 <= rarity 且最近的显式覆盖；直接遍历条目，不复制 TreeMap，也不随 rarity 数值增大而线性膨胀。
+        int bestLevel = Integer.MIN_VALUE;
+        for (Map.Entry<Integer, LevelOverride> e : data.rarities.entrySet()) {
+            int level = e.getKey();
+            LevelOverride o = e.getValue();
+            if (level <= rarity && level > bestLevel && o != null && o.itemNameColor != null) {
+                bestLevel = level;
+                acc = o.itemNameColor;
+            }
         }
         return acc;
     }
 
-    public static boolean isBorderEnabled() { return enableBorder; }
-    public static boolean isTooltipEnabled() { return enableTooltip; }
-    public static boolean isTooltipColorEnabled() { return tooltipColorEnabled; }
+    public static boolean isBorderEnabled() { return state.data.enableBorder; }
+    public static boolean isTooltipEnabled() { return state.data.enableTooltip; }
+    public static boolean isTooltipColorEnabled() { return state.data.tooltipColorEnabled; }
 
     public static boolean isLevelTooltipEnabled(int rarity) {
-        return isTooltipEnabled() && getTooltip(rarity).show;
+        StyleState s = state;
+        return s.data.enableTooltip && cachedTooltip(s, rarity).show;
     }
 
     public static boolean isLevelRendererEnabled(int rarity) {
-        return isBorderEnabled() && getBorder(rarity).show;
+        StyleState s = state;
+        return s.data.enableBorder && cachedBorder(s, rarity).show;
     }
 
     public static boolean isLevelNameColorEnabled(int rarity) {
@@ -405,43 +576,64 @@ public class RarityStyleConfigManager {
     // ── 旧 client.json 全局开关委托入口 ──
 
     public static boolean getDefaultsNoRaritySkip() {
-        return defaults.noRarity.skip;
+        return state.data.defaults.noRarity.skip;
     }
 
     public static int getDefaultsNoRarityDefaultRarity() {
-        return defaults.noRarity.defaultRarity;
+        return state.data.defaults.noRarity.defaultRarity;
     }
 
     public static boolean getDefaultUseTexture() {
-        return defaults.border.useTexture;
+        return state.data.defaults.border.useTexture;
     }
 
     public static int getDefaultBorderStyle() {
-        return defaults.border.style;
+        return state.data.defaults.border.style;
     }
 
     public static void setDefaultUseTexture(boolean useTexture) {
-        defaults.border.useTexture = useTexture;
-        defaults.border.useTextureSpecified = true;
-        saveToFile();
-        injectColors();
+        synchronized (STYLE_LOCK) {
+            StyleData next;
+            if (batchDepth > 0) {
+                next = ensureBatchWorking();
+                next.defaults.border.useTexture = useTexture;
+                next.defaults.border.useTextureSpecified = true;
+                return;
+            }
+            next = copyData(state.data);
+            next.defaults.border.useTexture = useTexture;
+            next.defaults.border.useTextureSpecified = true;
+            if (!writeStyleData(next)) return;
+            injectColors(next);
+            state = new StyleState(GENERATION.incrementAndGet(), next);
+        }
     }
 
     public static void setDefaultItemNameColor(boolean enable) {
-        defaults.itemNameColor = enable;
-        saveToFile();
+        synchronized (STYLE_LOCK) {
+            StyleData next;
+            if (batchDepth > 0) {
+                next = ensureBatchWorking();
+                next.defaults.itemNameColor = enable;
+                return;
+            }
+            next = copyData(state.data);
+            next.defaults.itemNameColor = enable;
+            if (!writeStyleData(next)) return;
+            state = new StyleState(GENERATION.incrementAndGet(), next);
+        }
     }
 
     public static String getLevelTranslationKey(int rarity) {
-        return getTooltip(rarity).level.translationKey;
+        return cachedTooltip(state, rarity).level.translationKey;
     }
 
     public static String getLevelFallbackKey(int rarity) {
-        return getTooltip(rarity).level.fallback;
+        return cachedTooltip(state, rarity).level.fallback;
     }
 
     public static String getTooltipContent(int rarity) {
-        return getTooltip(rarity).content;
+        return cachedTooltip(state, rarity).content;
     }
 
     /**
@@ -449,8 +641,9 @@ public class RarityStyleConfigManager {
      * 按 @{level}/@{star} 占位符替换，并对模板中的 $(key) 嵌入键做翻译解析
      */
     public static String buildTooltipText(int rarity) {
-        String content = getTooltip(rarity).content;
-        String levelText = buildLevelText(rarity);
+        StyleState s = state;
+        String content = cachedTooltip(s, rarity).content;
+        String levelText = buildLevelText(s, rarity);
         String starText = org.yanbwe.raritycore.util.ComponentBuilder.getStars(rarity);
         final String levelToken = "@{level}";
         final String starToken = "@{star}";
@@ -495,13 +688,14 @@ public class RarityStyleConfigManager {
     /**
      * 构建 level 段文本（翻译键解析 + 缺失回退），与渲染路径行为一致
      */
-    private static String buildLevelText(int rarity) {
-        String keyTemplate = getLevelTranslationKey(rarity);
+    private static String buildLevelText(StyleState s, int rarity) {
+        TooltipConfig t = cachedTooltip(s, rarity);
+        String keyTemplate = t.level.translationKey;
         String key = keyTemplate.replace("{level}", String.valueOf(rarity));
         if (org.yanbwe.raritycore.util.StringResolver.isTranslationKey(key)) {
             String realKey = org.yanbwe.raritycore.util.StringResolver.extractKey(key);
             if (org.yanbwe.raritycore.util.StringResolver.isKeyMissing(realKey)) {
-                String fb = getLevelFallbackKey(rarity).replace("{level}", String.valueOf(rarity));
+                String fb = t.level.fallback.replace("{level}", String.valueOf(rarity));
                 if (org.yanbwe.raritycore.util.StringResolver.isTranslationKey(fb)) {
                     return org.yanbwe.raritycore.util.StringResolver.translateAsString(
                             org.yanbwe.raritycore.util.StringResolver.extractKey(fb));
@@ -513,8 +707,9 @@ public class RarityStyleConfigManager {
         return org.yanbwe.raritycore.util.StringResolver.resolveEmbeddedKeys(key);
     }
 
+    /** 返回星星配置的深拷贝，调用方修改不会污染已发布快照 */
     public static StarSegmentConfig getStarConfig(int rarity) {
-        return getTooltip(rarity).star;
+        return copyStar(cachedTooltip(state, rarity).star);
     }
 
     /**
@@ -524,16 +719,18 @@ public class RarityStyleConfigManager {
      * inherit 复用最高已配置档位（MAX_RARITY）纹理，具体路径则使用该路径（支持 {level}）
      */
     public static String getBorderTexture(int rarity) {
-        String path = getBorder(rarity).defaultTexture.replace("{level}", String.valueOf(rarity));
+        StyleState s = state;
+        BorderConfig b = cachedBorder(s, rarity);
+        String path = b.defaultTexture.replace("{level}", String.valueOf(rarity));
         if (rarity <= RarityConstants.MAX_RARITY) {
             return path;
         }
-        if (getBorder(rarity).defaultTextureSpecified) {
+        if (b.defaultTextureSpecified) {
             return path;
         }
-        String fb = getBorder(rarity).fallback;
+        String fb = b.fallback;
         if (fb != null && fb.equalsIgnoreCase("inherit")) {
-            return getBorder(RarityConstants.MAX_RARITY).defaultTexture
+            return cachedBorder(s, RarityConstants.MAX_RARITY).defaultTexture
                 .replace("{level}", String.valueOf(RarityConstants.MAX_RARITY));
         }
         if (fb != null && !fb.isEmpty()) {
@@ -546,17 +743,17 @@ public class RarityStyleConfigManager {
 
     /** 边框回退纹理（defaults.border.fallback） */
     public static String getBorderFallback() {
-        return defaults.border.fallback;
+        return state.data.defaults.border.fallback;
     }
 
     /** 逐级边框是否使用纹理 */
     public static boolean isBorderUseTexture(int rarity) {
-        return getBorder(rarity).useTexture;
+        return cachedBorder(state, rarity).useTexture;
     }
 
     /** 逐级边框样式（1=实心，0=空心） */
     public static int getBorderStyle(int rarity) {
-        return getBorder(rarity).style;
+        return cachedBorder(state, rarity).style;
     }
 
     /**
@@ -564,19 +761,14 @@ public class RarityStyleConfigManager {
      * 便于运行时诊断，不反映写入未保存的缓冲状态
      */
     public static StyleSnapshot getStyleSnapshot(int rarity) {
-        BorderConfig b = getBorder(rarity);
-        TooltipConfig t = getTooltip(rarity);
+        StyleState s = state;
+        BorderConfig b = cachedBorder(s, rarity);
+        TooltipConfig t = cachedTooltip(s, rarity);
         return new StyleSnapshot(rarity, b.useTexture, b.style, b.fallback, t.show, t.content,
                 t.colored, t.star.mode, t.star.repeatChar, t.star.custom, t.star.colored);
     }
 
     // ── 批量写入（防抖） ──
-
-    /** 批量写入进行中的计数器；大于 0 时跳过逐条 saveToFile 与事件发布 */
-    private static int batchDepth = 0;
-
-    /** 批量写入期间被修改的等级与变更项组合（用于去重，结束时按真实变更类型发布事件） */
-    private static final java.util.Set<BatchChange> batchTouched = new java.util.HashSet<>();
 
     /** 批量写入的单个变更标记：等级 + 变更项 */
     private static final class BatchChange {
@@ -601,48 +793,81 @@ public class RarityStyleConfigManager {
         }
     }
 
-    /** 开始批量写入，期间 setter 不逐条写盘与发布事件 */
-    public static void beginStyleBatch() {
-        batchDepth++;
+    /** 调用方必须已持有 STYLE_LOCK */
+    private static StyleData ensureBatchWorking() {
+        if (batchWorking == null) {
+            batchWorking = copyData(state.data);
+        }
+        return batchWorking;
     }
 
-    /** 结束批量写入，统一写盘并发布一次聚合事件 */
-    public static void endStyleBatch() {
-        if (batchDepth <= 0) {
-            return;
-        }
-        batchDepth--;
-        if (batchDepth == 0) {
-            saveToFile();
-            for (BatchChange c : batchTouched) {
-                notifyStyleChanged(c.rarity, c.target);
+    /** 开始批量写入，期间 setter 只在草稿上修改，不写盘、不发布、不发事件 */
+    public static void beginStyleBatch() {
+        synchronized (STYLE_LOCK) {
+            if (batchDepth == 0) {
+                batchWorking = copyData(state.data);
+                batchTouched.clear();
             }
+            batchDepth++;
+        }
+    }
+
+    /** 结束批量写入：成功写盘后才发布一次新快照，并发布聚合事件 */
+    public static void endStyleBatch() {
+        List<BatchChange> touched;
+        synchronized (STYLE_LOCK) {
+            if (batchDepth <= 0) {
+                return;
+            }
+            batchDepth--;
+            if (batchDepth > 0) {
+                return;
+            }
+            StyleData working = batchWorking;
+            batchWorking = null;
+            touched = new ArrayList<>(batchTouched);
             batchTouched.clear();
+            if (working == null) {
+                return;
+            }
+            if (!writeStyleData(working)) {
+                // 持久化失败：不发布草稿，避免内存与磁盘不一致
+                return;
+            }
+            state = new StyleState(GENERATION.incrementAndGet(), working);
+        }
+        for (BatchChange c : touched) {
+            notifyStyleChanged(c.rarity, c.target);
         }
     }
 
     /**
      * 以单个数据对象整体写入某等级的视觉表现配置
-     * 未设置的字段（null/未设置）保留现有值
+     * 未设置的字段（null/未设置）保留现有值；整次补丁作为一次批量写入持久化
      */
     public static void setStyle(StylePatch patch) {
         if (patch == null) {
             return;
         }
-        if (patch.borderUseTexture != null) {
-            setBorderUseTexture(patch.rarity, patch.borderUseTexture);
-        }
-        if (patch.borderStyle != null) {
-            setBorderStyle(patch.rarity, patch.borderStyle);
-        }
-        if (patch.tooltipContent != null) {
-            setTooltipContent(patch.rarity, patch.tooltipContent);
-        }
-        if (patch.starMode != null) {
-            setStarMode(patch.rarity, patch.starMode);
-        }
-        if (patch.starRepeatChar != null) {
-            setStarRepeatChar(patch.rarity, patch.starRepeatChar);
+        beginStyleBatch();
+        try {
+            if (patch.borderUseTexture != null) {
+                setBorderUseTexture(patch.rarity, patch.borderUseTexture);
+            }
+            if (patch.borderStyle != null) {
+                setBorderStyle(patch.rarity, patch.borderStyle);
+            }
+            if (patch.tooltipContent != null) {
+                setTooltipContent(patch.rarity, patch.tooltipContent);
+            }
+            if (patch.starMode != null) {
+                setStarMode(patch.rarity, patch.starMode);
+            }
+            if (patch.starRepeatChar != null) {
+                setStarRepeatChar(patch.rarity, patch.starRepeatChar);
+            }
+        } finally {
+            endStyleBatch();
         }
     }
 
@@ -690,93 +915,96 @@ public class RarityStyleConfigManager {
     // ── 主开关写入 ──
 
     public static void setBorderEnabled(boolean enable) {
-        enableBorder = enable;
-        persistStyleChange(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.BORDER_ENABLED);
+        mutateAndPublish(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.BORDER_ENABLED,
+                d -> d.enableBorder = enable);
     }
 
     public static void setTooltipEnabled(boolean enable) {
-        enableTooltip = enable;
-        persistStyleChange(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.TOOLTIP_ENABLED);
+        mutateAndPublish(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.TOOLTIP_ENABLED,
+                d -> d.enableTooltip = enable);
     }
 
     public static void setTooltipColorEnabled(boolean enable) {
-        tooltipColorEnabled = enable;
-        persistStyleChange(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.TOOLTIP_COLOR_ENABLED);
+        mutateAndPublish(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.TOOLTIP_COLOR_ENABLED,
+                d -> d.tooltipColorEnabled = enable);
     }
 
     // ── 无稀有度回退写入 ──
 
     public static void setNoRaritySkip(boolean skip) {
-        defaults.noRarity.skip = skip;
-        persistStyleChange(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.NO_RARITY_SKIP);
+        mutateAndPublish(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.NO_RARITY_SKIP,
+                d -> d.defaults.noRarity.skip = skip);
     }
 
     public static void setNoRarityDefaultRarity(int rarity) {
-        defaults.noRarity.defaultRarity = rarity;
-        persistStyleChange(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.NO_RARITY_DEFAULT_RARITY);
+        requireValidRarity(rarity);
+        mutateAndPublish(0, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.NO_RARITY_DEFAULT_RARITY,
+                d -> d.defaults.noRarity.defaultRarity = rarity);
     }
 
-    // ── 逐级边框写入 ──
+    // ── 逐级边框写入（只改目标字段，兄弟字段原样保留） ──
 
     public static void setBorderUseTexture(int rarity, boolean useTexture) {
-        LevelOverride o = ensureOverride(rarity);
-        o.border = o.border == null ? new BorderConfig() : o.border;
-        BorderConfig b = o.border;
-        BorderConfig base = previousBorder(rarity);
-        b.useTexture = useTexture;
-        b.useTextureSpecified = true;
-        b.defaultTexture = base.defaultTexture;
-        b.style = base.style;
-        b.show = base.show;
-        b.fallback = base.fallback;
-        persistStyleChange(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.BORDER_USE_TEXTURE);
+        requireValidRarity(rarity);
+        mutateAndPublish(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.BORDER_USE_TEXTURE, d -> {
+            LevelOverride o = ensureOverride(d, rarity);
+            if (o.border == null) o.border = new BorderConfig();
+            o.border.useTexture = useTexture;
+            o.border.useTextureSpecified = true;
+        });
     }
 
     public static void setBorderStyle(int rarity, int style) {
-        LevelOverride o = ensureOverride(rarity);
-        o.border = o.border == null ? new BorderConfig() : o.border;
-        BorderConfig b = o.border;
-        BorderConfig base = previousBorder(rarity);
-        b.style = style;
-        b.styleSpecified = true;
-        b.useTexture = base.useTexture;
-        b.defaultTexture = base.defaultTexture;
-        b.show = base.show;
-        b.fallback = base.fallback;
-        persistStyleChange(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.BORDER_STYLE);
+        requireValidRarity(rarity);
+        mutateAndPublish(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.BORDER_STYLE, d -> {
+            LevelOverride o = ensureOverride(d, rarity);
+            if (o.border == null) o.border = new BorderConfig();
+            o.border.style = style;
+            o.border.styleSpecified = true;
+        });
     }
 
     // ── 工具提示内容写入 ──
 
     public static void setTooltipContent(int rarity, String content) {
-        LevelOverride o = ensureOverride(rarity);
-        o.tooltip = o.tooltip == null ? new TooltipConfig() : o.tooltip;
-        TooltipConfig t = o.tooltip;
-        TooltipConfig base = previousTooltip(rarity);
-        copyTooltip(base, t);
-        t.content = content;
-        t.contentSpecified = true;
-        persistStyleChange(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.TOOLTIP_CONTENT);
+        requireValidRarity(rarity);
+        if (content == null) throw new IllegalArgumentException("tooltip content must not be null");
+        mutateAndPublish(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.TOOLTIP_CONTENT, d -> {
+            LevelOverride o = ensureOverride(d, rarity);
+            if (o.tooltip == null) o.tooltip = new TooltipConfig();
+            o.tooltip.content = content;
+            o.tooltip.contentSpecified = true;
+        });
     }
 
     // ── 星星写入 ──
 
     public static void setStarMode(int rarity, String mode) {
-        LevelOverride o = ensureOverride(rarity);
-        o.tooltip = o.tooltip == null ? new TooltipConfig() : o.tooltip;
-        StarSegmentConfig s = o.tooltip.star;
-        s.mode = mode;
-        s.modeSpecified = true;
-        persistStyleChange(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.STAR_MODE);
+        requireValidRarity(rarity);
+        if (mode == null) throw new IllegalArgumentException("star mode must not be null");
+        mutateAndPublish(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.STAR_MODE, d -> {
+            LevelOverride o = ensureOverride(d, rarity);
+            if (o.tooltip == null) o.tooltip = new TooltipConfig();
+            o.tooltip.star.mode = mode;
+            o.tooltip.star.modeSpecified = true;
+        });
     }
 
     public static void setStarRepeatChar(int rarity, String repeatChar) {
-        LevelOverride o = ensureOverride(rarity);
-        o.tooltip = o.tooltip == null ? new TooltipConfig() : o.tooltip;
-        StarSegmentConfig s = o.tooltip.star;
-        s.repeatChar = repeatChar;
-        s.repeatCharSpecified = true;
-        persistStyleChange(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.STAR_REPEAT_CHAR);
+        requireValidRarity(rarity);
+        if (repeatChar == null) throw new IllegalArgumentException("star repeatChar must not be null");
+        mutateAndPublish(rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget.STAR_REPEAT_CHAR, d -> {
+            LevelOverride o = ensureOverride(d, rarity);
+            if (o.tooltip == null) o.tooltip = new TooltipConfig();
+            o.tooltip.star.repeatChar = repeatChar;
+            o.tooltip.star.repeatCharSpecified = true;
+        });
+    }
+
+    private static void requireValidRarity(int rarity) {
+        if (rarity < RarityConstants.MIN_RARITY) {
+            throw new IllegalArgumentException("rarity must be >= " + RarityConstants.MIN_RARITY + ", got " + rarity);
+        }
     }
 
     private static void notifyStyleChanged(int rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget target) {
@@ -784,59 +1012,42 @@ public class RarityStyleConfigManager {
             new org.yanbwe.raritycore.event.RarityStyleChangedEvent(rarity, target));
     }
 
-    /** setter 写入后调用：批量进行中时仅记录变更，否则立即写盘并发布事件 */
-    private static void persistStyleChange(int rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget target) {
-        if (batchDepth > 0) {
-            batchTouched.add(new BatchChange(rarity, target));
-            return;
+    /**
+     * 在写时复制草稿上应用单个变更：批量中只改草稿；否则校验通过并成功写盘后才发布新快照并通知。
+     */
+    private static void mutateAndPublish(int rarity, org.yanbwe.raritycore.event.RarityStyleChangedEvent.ChangeTarget target,
+                                         StyleMutation mutation) {
+        synchronized (STYLE_LOCK) {
+            if (batchDepth > 0) {
+                StyleData working = ensureBatchWorking();
+                mutation.apply(working);
+                batchTouched.add(new BatchChange(rarity, target));
+                return;
+            }
+            StyleData next = copyData(state.data);
+            mutation.apply(next);
+            if (!writeStyleData(next)) {
+                return; // 持久化失败：内存保持旧快照，事件不发布
+            }
+            state = new StyleState(GENERATION.incrementAndGet(), next);
         }
-        saveToFile();
         notifyStyleChanged(rarity, target);
     }
 
     // ── 逐级覆盖辅助 ──
 
-    private static LevelOverride ensureOverride(int rarity) {
-        LevelOverride o = RARITIES.get(rarity);
+    private static LevelOverride ensureOverride(StyleData d, int rarity) {
+        LevelOverride o = d.rarities.get(rarity);
         if (o == null) {
             o = new LevelOverride();
-            RARITIES.put(rarity, o);
+            d.rarities.put(rarity, o);
         }
         return o;
     }
 
-    private static BorderConfig previousBorder(int rarity) {
-        BorderConfig base = new BorderConfig();
-        base.useTexture = defaults.border.useTexture;
-        base.defaultTexture = defaults.border.defaultTexture;
-        base.style = defaults.border.style;
-        base.show = defaults.border.show;
-        base.fallback = defaults.border.fallback;
-        for (int l = 1; l < rarity; l++) {
-            LevelOverride o = RARITIES.get(l);
-            if (o != null && o.border != null) {
-                if (o.border.useTextureSpecified) base.useTexture = o.border.useTexture;
-                if (o.border.defaultTextureSpecified) base.defaultTexture = o.border.defaultTexture;
-                if (o.border.styleSpecified) base.style = o.border.style;
-                if (o.border.showSpecified) base.show = o.border.show;
-                if (o.border.fallbackSpecified) base.fallback = o.border.fallback;
-            }
-        }
-        return base;
-    }
-
-    private static TooltipConfig previousTooltip(int rarity) {
-        TooltipConfig base = new TooltipConfig();
-        copyTooltip(defaults.tooltip, base);
-        for (int l = 1; l < rarity; l++) {
-            LevelOverride o = RARITIES.get(l);
-            if (o != null && o.tooltip != null) mergeTooltip(o.tooltip, base);
-        }
-        return base;
-    }
-
     // ───────────────────────── 内部工具 ─────────────────────────
 
+    /** 仅复制生效值（不带 *Specified 标记），用于合并默认值进累计结果 */
     private static void copyTooltip(TooltipConfig src, TooltipConfig dst) {
         dst.show = src.show;
         dst.content = src.content;
@@ -864,15 +1075,6 @@ public class RarityStyleConfigManager {
     }
 
     // ── 逐级序列化（只写显式指定的字段，保住"未指定即向低等级继承"语义）──
-    //
-    // 历史缺陷：buildCurrentConfigJson 的 rarities 循环写 border 时无条件写全 4 个字段，
-    // 而 tooltip 整个字段根本没被写。后果有二：
-    //   1. 任何一次保存（含 setTooltipContent/setStarMode 等 setter 触发的 saveToFile）
-    //      都会把用户在 RarityStyle.json 里手写的 rarities.<n>.tooltip 段从文件里抹掉，
-    //      且 parseLevelOverride 读不回来 → 手写配置永久失效、setter 改动重启即失。
-    //   2. border 全字段写出后，重载时 parseBorder 把它们全部标为 *Specified=true，
-    //      于是"未指定即继承低等级/默认值"在首次保存后永久失效。
-    // 现在两个方法都只写 *Specified 为真的键，上述两个问题一并消除。
 
     /** 按 *Specified 标记精确写 border 段；无任何显式字段时返回 null（不写出该键） */
     private static JsonObject writeBorder(BorderConfig b) {
@@ -914,67 +1116,76 @@ public class RarityStyleConfigManager {
         return o.size() == 0 ? null : o;
     }
 
-    private static void injectColors() {
+    private static void injectColors(StyleData data) {
         Map<Integer, Integer> colors = new HashMap<>();
         for (int i = 1; i <= RarityConstants.MAX_RARITY; i++) {
-            colors.put(i, getColor(i));
+            colors.put(i, getColor(data, i));
         }
         RarityColorUtil.setCustomColors(colors);
     }
 
-    // ───────────────────────── 默认配置生成 ─────────────────────────
+    // ───────────────────────── 持久化 ─────────────────────────
 
+    /** 把当前已发布快照（或批量中的草稿）写入磁盘；不改变已发布状态 */
     public static void saveToFile() {
-        JsonObject root = buildCurrentConfigJson();
-        try {
-            try (OutputStreamWriter writer = new OutputStreamWriter(Files.newOutputStream(CONFIG_FILE), StandardCharsets.UTF_8)) {
-                GSON.toJson(root, writer);
-            }
-        } catch (Exception e) {
-            RarityCore.LOGGER.error("Cannot save RarityStyle config: {}", CONFIG_FILE, e);
+        synchronized (STYLE_LOCK) {
+            StyleData d = (batchDepth > 0 && batchWorking != null) ? batchWorking : state.data;
+            writeStyleData(d);
         }
     }
 
-    private static JsonObject buildCurrentConfigJson() {
+    /** 仅写盘，成功返回 true；调用方决定是否发布新快照 */
+    private static boolean writeStyleData(StyleData data) {
+        JsonObject root = buildCurrentConfigJson(data);
+        try (OutputStreamWriter writer = new OutputStreamWriter(Files.newOutputStream(CONFIG_FILE), StandardCharsets.UTF_8)) {
+            GSON.toJson(root, writer);
+            return true;
+        } catch (Exception e) {
+            RarityCore.LOGGER.error("Cannot save RarityStyle config: {}", CONFIG_FILE, e);
+            return false;
+        }
+    }
+
+    private static JsonObject buildCurrentConfigJson(StyleData data) {
         JsonObject root = createDefaultConfigJson();
-        root.addProperty("enableBorder", enableBorder);
-        root.addProperty("enableTooltip", enableTooltip);
-        root.addProperty("tooltipColorEnabled", tooltipColorEnabled);
+        root.addProperty("enableBorder", data.enableBorder);
+        root.addProperty("enableTooltip", data.enableTooltip);
+        root.addProperty("tooltipColorEnabled", data.tooltipColorEnabled);
         // defaults
         JsonObject d = new JsonObject();
-        d.addProperty("color", defaults.color);
+        d.addProperty("color", data.defaults.color);
         JsonObject border = new JsonObject();
-        border.addProperty("useTexture", defaults.border.useTexture);
-        border.addProperty("defaultTexture", defaults.border.defaultTexture);
-        border.addProperty("style", defaults.border.style);
-        border.addProperty("show", defaults.border.show);
-        border.addProperty("fallback", defaults.border.fallback);
+        border.addProperty("useTexture", data.defaults.border.useTexture);
+        border.addProperty("defaultTexture", data.defaults.border.defaultTexture);
+        border.addProperty("style", data.defaults.border.style);
+        border.addProperty("show", data.defaults.border.show);
+        border.addProperty("fallback", data.defaults.border.fallback);
         d.add("border", border);
         JsonObject tooltip = new JsonObject();
-        tooltip.addProperty("show", defaults.tooltip.show);
-        tooltip.addProperty("content", defaults.tooltip.content);
-        tooltip.addProperty("colored", defaults.tooltip.colored);
+        tooltip.addProperty("show", data.defaults.tooltip.show);
+        tooltip.addProperty("content", data.defaults.tooltip.content);
+        tooltip.addProperty("colored", data.defaults.tooltip.colored);
         JsonObject level = new JsonObject();
-        level.addProperty("colored", defaults.tooltip.level.colored);
-        level.addProperty("translationKey", defaults.tooltip.level.translationKey);
-        level.addProperty("fallback", defaults.tooltip.level.fallback);
+        level.addProperty("colored", data.defaults.tooltip.level.colored);
+        level.addProperty("translationKey", data.defaults.tooltip.level.translationKey);
+        level.addProperty("fallback", data.defaults.tooltip.level.fallback);
         tooltip.add("level", level);
         JsonObject star = new JsonObject();
-        star.addProperty("colored", defaults.tooltip.star.colored);
-        star.addProperty("mode", defaults.tooltip.star.mode);
-        star.addProperty("repeatChar", defaults.tooltip.star.repeatChar);
-        star.addProperty("custom", defaults.tooltip.star.custom);
+        star.addProperty("colored", data.defaults.tooltip.star.colored);
+        star.addProperty("mode", data.defaults.tooltip.star.mode);
+        star.addProperty("repeatChar", data.defaults.tooltip.star.repeatChar);
+        star.addProperty("custom", data.defaults.tooltip.star.custom);
         tooltip.add("star", star);
         d.add("tooltip", tooltip);
-        d.addProperty("itemNameColor", defaults.itemNameColor);
+        d.addProperty("itemNameColor", data.defaults.itemNameColor);
         JsonObject noRarity = new JsonObject();
-        noRarity.addProperty("skip", defaults.noRarity.skip);
-        noRarity.addProperty("defaultRarity", defaults.noRarity.defaultRarity);
+        noRarity.addProperty("skip", data.defaults.noRarity.skip);
+        noRarity.addProperty("defaultRarity", data.defaults.noRarity.defaultRarity);
         d.add("noRarity", noRarity);
         root.add("defaults", d);
         // rarities：只写显式指定的字段，未指定的字段保持缺省以便向低等级继承
         JsonObject rarities = new JsonObject();
-        for (Map.Entry<Integer, LevelOverride> e : RARITIES.entrySet()) {
+        for (Map.Entry<Integer, LevelOverride> e : new TreeMap<>(data.rarities).entrySet()) {
             LevelOverride o = e.getValue();
             JsonObject entry = new JsonObject();
             if (o.colorSpecified) entry.addProperty("color", o.color);

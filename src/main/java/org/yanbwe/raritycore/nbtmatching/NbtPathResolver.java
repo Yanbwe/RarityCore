@@ -66,6 +66,20 @@ public class NbtPathResolver {
     /**
      * 递归解析路径
      */
+    public static List<Tag> resolveAll(CompoundTag nbt, String path) {
+        if (nbt == null || path == null || path.isEmpty()) {
+            return java.util.Collections.emptyList();
+        }
+        if (containsWildcard(path)) {
+            return resolveWildcardPath(nbt, path);
+        }
+        Tag resolved = resolve(nbt, path);
+        return resolved == null ? java.util.Collections.emptyList() : java.util.Collections.singletonList(resolved);
+    }
+
+    /**
+     * 递归解析路径
+     */
     private static Tag resolvePathRecursive(Tag current, String remainingPath) {
         if (remainingPath.isEmpty()) {
             return current;
