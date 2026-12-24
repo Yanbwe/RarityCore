@@ -1,6 +1,6 @@
 # RarityCore Changelog
 
-## [Unreleased]
+## [1201.14.6]
 
 ### Fixed
 - Reload and registry layering: `/raritycore reload` and datapack `/reload` now rebuild the effective result as datapack < auto-calculated < manual `FinalRarity.json`; deleted or changed entries and old registrations no longer survive across reloads or world changes. Auto-rarity loading no longer clears the manual batch queue, all files under the `FinalRarity.json` folder take effect, and online clients receive the new rarities after a datapack reload without rejoining.
@@ -15,7 +15,7 @@
 - Release: the workflow verifies that the tag matches `mod_version` and allows manual dispatch only from `1.20.1-forge`; builds pin `SOURCE_DATE_EPOCH` so the same commit yields the same jar; the Release and artifact both include `sha256sums.txt`.
 
 ### Documentation
-- README dependency examples now use `1201.14.5` and the 1.21.1 dependency section is gone; the Wiki pages for the API, KubeJS, style configuration and compatibility match the current implementation.
+- README dependency examples now use `1201.14.6` and the 1.21.1 dependency section is gone; the Wiki pages for the API, KubeJS, style configuration and compatibility match the current implementation.
 
 ## [1201.14.5]
 
