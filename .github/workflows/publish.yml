@@ -92,6 +92,23 @@ jobs:
           test -f build/reobfJar/output.jar
           test -f "$JAR"
           cmp build/reobfJar/output.jar "$JAR"
+          ENTRIES="$RUNNER_TEMP/release-jar-entries.txt"
+          jar tf "$JAR" > "$ENTRIES"
+          for CLASS in \
+            RarityChangeEventJS \
+            RarityCoreKubeJSBridge \
+            RarityCoreKubeJSEvents \
+            RarityCoreKubeJSPlugin \
+            RarityCoreWrapper \
+            RarityQueryEventJS \
+            RarityTooltipEventJS; do
+            ENTRY="org/yanbwe/raritycore/compat/kubejs/${CLASS}.class"
+            if ! grep -Fqx "$ENTRY" "$ENTRIES"; then
+              echo "::error::Release JAR is missing KubeJS integration class: $ENTRY"
+              exit 1
+            fi
+          done
+          echo "Verified KubeJS integration classes in $JAR"
 
       - name: Generate checksum
         env:

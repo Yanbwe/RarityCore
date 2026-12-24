@@ -133,6 +133,20 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 repositories {
     // Put repositories for dependencies here
     // ForgeGradle automatically adds the Forge maven and Maven Central for you
+
+    // KubeJS 可选联动的编译依赖从官方固定版本仓库解析，干净检出和 CI 使用同一组坐标。
+    maven {
+        url = 'https://maven.latvian.dev/releases'
+        content {
+            includeGroup 'dev.latvian.mods'
+        }
+    }
+    maven {
+        url = 'https://maven.architectury.dev/'
+        content {
+            includeGroup 'dev.architectury'
+        }
+    }
 }
 
 dependencies {
@@ -161,17 +175,11 @@ dependencies {
     implementation 'org.spongepowered:mixin:0.8.5'
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
 
-    // KubeJS optional integration (from libs/)
-    compileOnly files('libs/kubejs-forge-2001.6.5-build.26.jar')
-    compileOnly files('libs/rhino-forge-2001.2.3-build.10.jar')
-    compileOnly files('libs/architectury-9.2.14-forge.jar')
+    // KubeJS optional integration: pinned official Maven artifacts, without transitive dependencies.
+    compileOnly('dev.latvian.mods:kubejs-forge:2001.6.5-build.26') { transitive = false }
+    compileOnly('dev.latvian.mods:rhino-forge:2001.2.3-build.10') { transitive = false }
+    compileOnly('dev.architectury:architectury-forge:9.2.14') { transitive = false }
 
-}
-
-// KubeJS 依赖不存在时排除相关源码
-def kubejsLib = file('libs/kubejs-forge-2001.6.5-build.26.jar')
-if (!kubejsLib.exists()) {
-    sourceSets.main.java.exclude('**/compat/kubejs/**')
 }
 
 // This block of code expands all declared replace properties in the specified resource targets.
