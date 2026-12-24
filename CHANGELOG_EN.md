@@ -1,5 +1,13 @@
 # RarityCore Changelog
 
+## [1201.14.7]
+
+### Fixed
+- Release build: GitHub Actions now resolves pinned KubeJS, Rhino and Architectury compile dependencies from their official Maven repositories, so the published JAR includes all seven classes required by the KubeJS integration without relying on a local `libs/` directory. A missing dependency now fails the build instead of silently excluding the integration sources, and the workflow verifies that these classes are packaged before creating the Release. Use `1201.14.7` instead of the `1201.14.6` release JAR, which lacked the KubeJS integration.
+
+### Documentation
+- The GitHub Packages dependency example now uses `1201.14.7`; this fix has not been uploaded to Modrinth, so its example stays on the currently available `1201.14.5`.
+
 ## [1201.14.6]
 
 ### Fixed

@@ -61,7 +61,7 @@ repositories {
 }
 
 dependencies {
-    implementation fg.deobf("maven.modrinth:raritycore:1201.14.6")
+    implementation fg.deobf("maven.modrinth:raritycore:1201.14.5")
 }
 ```
 </details>
@@ -86,7 +86,7 @@ repositories {
 }
 
 dependencies {
-    implementation fg.deobf("org.yanbwe:raritycore:1201.14.6")
+    implementation fg.deobf("org.yanbwe:raritycore:1201.14.7")
 }
 ```
 </details>
