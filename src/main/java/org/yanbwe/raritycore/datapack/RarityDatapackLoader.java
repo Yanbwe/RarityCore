@@ -18,7 +18,7 @@ import java.util.Set;
 
 public class RarityDatapackLoader implements SimpleSynchronousResourceReloadListener {
     private static final Gson GSON = new Gson();
-    private static final String DATA_PATH = "data/raritycore/rarity/";
+    private static final String DATA_PATH = "data/raritycore-fabric/rarity/";
     
     @Override
     public Identifier getFabricId() {

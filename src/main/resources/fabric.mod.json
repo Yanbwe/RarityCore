@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "id": "raritycore",
+  "id": "raritycore-fabric",
   "version": "${version}",
   "name": "RarityCore",
   "description": "Yanbweeeeeeeeeeeeeee",
   "authors": [],
   "contact": {},
   "license": "GPL-3.0",
-  "icon": "assets/raritycore/icon.png",
+  "icon": "assets/raritycore-fabric/icon.png",
   "environment": "*",
   "entrypoints": {
     "fabric-datagen": [

@@ -14,7 +14,7 @@ loom {
     splitEnvironmentSourceSets()
 
     mods {
-        "raritycore" {
+        "raritycore-fabric" {
             sourceSet sourceSets.main
             sourceSet sourceSets.client
         }

@@ -17,7 +17,7 @@ import org.yanbwe.raritycore.registry.RarityRegistry;
 
 public class Raritycore implements ModInitializer {
 
-    public static final String MOD_ID = "raritycore";
+    public static final String MOD_ID = "raritycore-fabric";
     public static final Logger LOGGER = LoggerFactory.getLogger("RarityCore");
 
     @Override
